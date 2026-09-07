@@ -34,6 +34,12 @@ lock --keep rambler1.txt              # original survives, verification still ru
 erase old-notes.txt                   # just shred, no crypto
 erase from-iphone/                    # a directory: every file inside
                                       # shredded, tree removed, gone.
+lockd --pass letter-for-the-aunt.txt  # one-off: lockd picks the passphrase,
+                                      # files it in the receipt book; she
+                                      # opens it with any age app + words
+lockd -d letter-for-the-aunt.txt.age  # later: the receipt book answers
+                                      # before anyone typing anything
+lockd --inspect mystery.age           # peek: what could open this? no decrypt
 ```
 
 `erase` asks nothing. Shred is issued to make a thing gone, so it goes —
