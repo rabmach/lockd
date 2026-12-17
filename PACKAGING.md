@@ -30,13 +30,21 @@ overwrites a user setting silently. Merger rules below.
 ### Dependencies (the whole list)
 
 Hard requirements: `age`, `age-keygen` (same package), `shred`, `cmp`,
-`script` — coreutils/util-linux: present in EVERY distro. The only extra
-Debian packages are `age` and, for desktops, `yad`, `xclip`,
-`libnotify-bin`.
+`script` — coreutils/util-linux: present in EVERY distro. For update checks
+and the managed age downloader, `curl` and `sha256sum` (coreutils) are also
+needed; `tar`/`gzip` cover directory archives. The extra Debian packages are
+`age`, `curl`, and, for desktops, `yad`, `xclip`, `libnotify-bin`.
 
-- Debian-family: `sudo apt-get install age yad xclip libnotify-bin`
-- Whenever you prefer: Arch `age yad xclip libnotify` · Fedora
-  `age xclip libnotify` (yad via COPR on some spins) · openSUSE similar.
+- Debian-family: `sudo apt-get install age curl yad xclip libnotify-bin`
+- Whenever you prefer: Arch `age curl yad xclip libnotify` · Fedora
+  `age curl xclip libnotify` (yad via COPR on some spins) · openSUSE similar.
+
+lockd can install and prefer a checksum-verified **managed upstream age**
+under `~/.local/share/lockd/age/` (falling back to system age); update state
+and logs live under `~/.local/state/lockd/`. `install.sh` offers that managed
+age by default and adds a user crontab marker block for Monday/Thursday
+09:00 local checks; `uninstall.sh` removes only that block and leaves managed
+age and logs intact. Updates never use sudo and never touch `/usr/bin/age`.
 
 Grace notes, not requirements: `zenity`/`kdialog` (dialog fallbacks),
 `wl-clipboard` (Wayland clipboard), `python3` + `xmllint` only if your
@@ -106,6 +114,8 @@ Nothing else is written — no daemons, no autostart, no cron.
 ## Smoke test before you ship (5 minutes)
 
     lockd --selftest     # crypto roundtrips + plumbing, headless, silent
+    ./install.sh --selftest  # installer/uninstaller headless in temp HOME
+    lockd --check-age    # upstream version check (needs curl; 0/10/1)
     touch /tmp/x && lockd /tmp/x   # first-run key birth; password, done
     lockd -d /tmp/x.age --open     # unlock; file opens
     erase /tmp/x     # if you kept the original: one line, "and just like
@@ -124,7 +134,9 @@ Nothing else is written — no daemons, no autostart, no cron.
 
 Your keys are your users' keys: live in `~/.config/lockd/` and are NEVER
 touched by packaging, updates, or uninstall unless the user explicitly
-asks `uninstall.sh --purge` (which big-warns first). If a distro update
+asks `uninstall.sh --purge` (which big-warns first). Managed age
+(`~/.local/share/lockd/`) and update logs (`~/.local/state/lockd/`) are
+user-level and intentionally survive uninstall. If a distro update
 wipes `$HOME/.config/lockd` by accident, you have a bigger bug than us.
 
 That's the whole load. cp, paste, seed, ship: your users get the good

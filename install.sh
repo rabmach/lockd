@@ -171,7 +171,7 @@ install_managed_age() {
             return 0 ;;
     esac
     say "  fetching/verifying latest upstream age (user-level, no sudo)..."
-    if "$BINDIR/lockd" --update-age; then
+    if LOCKD_QUIET_UPDATE_SUCCESS=1 "$BINDIR/lockd" --update-age; then
         say "  managed age ready"
     else
         say "  WARN: managed age update failed - system age remains available"

@@ -364,9 +364,13 @@ versions, stubbed `curl`, dialogs, `notify-send`, `crontab`, and
 checksums). They cover effective-age resolution/fallback, version
 guards, update check/update/sanity/retention/locking, offer dialog
 choices and snooze, update-log rotation/pruning, plaintext and
-once-only encrypted legacy-key notices, and the installer/uninstaller
-roundtrip: managed-age install, legacy notice, summary + one
-notification, single idempotent cron block preserving user lines, and
+once-only encrypted legacy-key notices, key replacement with archived
+old-key fallback, explicit verified re-encryption (success + failure
+safety), missing-tool remedies, disk-full preflight, backup-skip tolerance,
+Update-now success notification, encrypted Desktop one-off receipt backup
+(no plaintext leak, decryptable, no-key/no-Desktop ordering), and the
+installer/uninstaller roundtrip: managed-age install, legacy notice, summary
++ one notification, single idempotent cron block preserving user lines, and
 uninstall cleanup keeping managed age/logs.
 
 ## How lockd tracks age upstream
@@ -408,9 +412,13 @@ So lockd now manages its own **managed age** from upstream while keeping
   / Details**. "Not now" snoozes that release version in state; scheduled
   checks suppress snoozed offers while manual checks still report them,
   and a newer release re-offers. Details opens the upstream release page.
-  Failed checks log the failure and send a calm desktop notification
-  rather than a modal. Normal encrypt/decrypt runs never touch the
-  network.
+  Failed checks and failed updates log, print, and send a calm desktop
+  notification with the reason and a proposed remedy (and active-age
+  reassurance) rather than a modal. Missing tools such as `curl` get the
+  right remedy (install it, then retry) instead of generic network advice.
+  A successful **Update now** sends one confirmation notification so a
+  cron-triggered offer does not finish silently. Normal encrypt/decrypt runs
+  never touch the network.
 - **Verified updates**: `lockd --update-age` selects the upstream asset
   for OS/architecture (Linux/Darwin/FreeBSD × amd64/arm64/arm; unsupported
   platforms report clearly and leave active age untouched), requires the
@@ -432,16 +440,33 @@ So lockd now manages its own **managed age** from upstream while keeping
   blocks. The installer ends with bound age version, backend, next check
   schedule, and log location plus one `notify-send` call. The uninstaller
   removes only the cron block and leaves managed age and logs intact.
-- **Legacy keys carry forward**: existing legacy keys and ciphertext keep
-  working; lockd never replaces keys or re-encrypts files automatically
-  and never scans the filesystem for `.age` files. `--check-legacy-keys`
-  inspects only the configured identity plus standard age/sops/rage key
-  locations (no secret material printed) and reports legacy keys with
-  what they are, why post-quantum matters, and the imperative to
-  replace/re-encrypt. `--check-age`/update offers surface the same
-  explanation when upstream 1.4.0+ is relevant. An encrypted legacy
-  lockd identity is noticed once on first unlock, fingerprinted via its
-  public key in state so later runs stay quiet.
+- **Legacy keys carry forward, with a real path forward**: existing legacy
+  keys and ciphertext keep working; lockd never replaces keys or re-encrypts
+  files automatically and never scans the filesystem for `.age` files. The
+  notice calms first ("nothing is wrong, files still work") and then names
+  `lockd --replace-legacy-key` and `lockd --reencrypt`. Replacement requires
+  effective age ≥ 1.4; if effective age is older it fetches and installs the
+  verified upstream age first and continues in the same command
+  (offline/update failure leaves everything unchanged). It creates and
+  verifies a new post-quantum key, archives the old encrypted key as a
+  decrypt-only fallback (same passphrase still opens old files), makes a
+  Desktop backup when possible (otherwise says the old key is still safely
+  archived), and switches future encryptions to the new key. `--reencrypt`
+  takes explicit files (or a file picker), decrypts with current/archived
+  identities, re-encrypts to the new key, verifies with the new key alone,
+  then atomically replaces the file; it preflights free space beside the
+  target, and failures leave the original untouched with a remedy and no
+  plaintext temp residue. `--check-legacy-keys` inspects only the configured
+  identity plus standard age/sops/rage key locations (no secret material
+  printed). `--check-age` and update offers surface the explanation when
+  upstream 1.4.0+ is relevant. An encrypted legacy lockd identity is noticed
+  once on first unlock, fingerprinted via its public key in state so later
+  runs stay quiet.
+- **Failure modes are part of the feature**: missing tools get the actual
+  remedy; every update failure path logs, prints, and notifies with why,
+  remedy, and reassurance; lock busy, unsupported platform, checksum/sanity
+  failures, no-Desktop backups, disk-full staging, and failed re-encrypt
+  moves all fail closed without touching the active key or original file.
 
 ## The Desktop backup and the one notice (2026-09-05)
 
@@ -475,6 +500,19 @@ the restored backup opens everything.
 reach for encryption already know they are wearing a purple shirt. The
 selftest carries the proof instead: backup → destroy → restore → decrypt,
 then restore with hostile metadata → still decrypts — forever.
+
+**One-off receipt backup (ticket 10).** `lockd --pass` still generates an
+age-grade passphrase, shows it once, and files it locally in the receipt
+book. When a default public key is remembered in config (stored at key
+birth/unlock/replacement; public, non-secret), lockd also writes one dated
+`lockd-oneoff-*.age` on the Desktop containing the new receipt lines,
+encrypted to that public key. Opening it requires the user's default lockd
+key, not the one-off passphrase; the file contains no plaintext passphrase.
+If no default key exists yet, the one-off still succeeds and says the
+Desktop backup was skipped until a normal lock creates the key. A missing
+Desktop or failed backup write never fails the one-off or touches the
+receipt book. The selftest proves encryption, no plaintext leak, recovery
+with the default key, and both no-key and no-Desktop ordering cases.
 
 ## Environment variables
 
