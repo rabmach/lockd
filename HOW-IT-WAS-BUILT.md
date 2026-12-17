@@ -6,8 +6,9 @@ works the way it works, and especially for anyone who wants to fold it
 
 lockd itself: one word encrypts, one word unlocks. `age` does the
 cryptography; lockd is everything around it — the dialogs, the
-file-manager integration, and above all the *rules*: verify before
-wiping, leave nothing behind, and prove it works before you trust it.
+file-manager integration, upstream-age updates with system fallback, and
+above all the *rules*: verify before wiping, leave nothing behind, and
+prove it works before you trust it.
 
 ---
 
@@ -125,9 +126,17 @@ removes only the block whose command points at lockd — nothing else.
 
 - **Guarded**: each desktop integration checks whether the target file
   manager / desktop is actually there, and skips politely if not.
-- **Idempotent**: re-running changes nothing (checked by name for
-  Thunar actions, by marker for the alias block, by command for
-  keybinds).
+- **Idempotent**: re-running changes nothing — checked by name for
+  Thunar actions, by marker for the alias and cron blocks, by command
+  for keybinds. It leaves config, identity, and existing crontab lines
+  untouched, and re-running does not duplicate managed age versions
+  or downloads.
+- **Managed age by default**: offers (default yes) to run
+  `lockd --update-age`, installing a checksum-verified upstream age
+  under the user's home; refusing or failing leaves system age usable.
+- **User crontab**: adds one marker-delimited block for Monday and
+  Thursday 09:00 local `--check-age` runs with `LOCKD_SCHEDULED=1` and
+  desktop display context, preserving every other line.
 - **Backed up**: every file it edits gets a `.bak-lockd` copy first.
 - **The user's own stuff wins**: if a user already defines
   `lock`/`unlock`/`erase` aliases outside lockd's guarded block, the
@@ -143,10 +152,14 @@ suggestion* rather than guessed.
 
 Reversibility is a tenet. `uninstall.sh` removes every piece the
 installer can create — command, desktop entries, icon, mime type,
-alias block, right-click scripts, service menus, Thunar actions, and
-all three keybinds (each only if it points at lockd). Keys and config
-survive unless `--purge` is given, and `--purge` says plainly that
-encrypted files elsewhere become unreadable forever.
+alias block, right-click scripts, service menus, Thunar actions, all
+three keybinds (each only if it points at lockd), and lockd's
+marker-delimited cron block while preserving the user's own crontab
+lines. Keys and config survive unless `--purge` is given, and
+`--purge` says plainly that encrypted files elsewhere become unreadable
+forever. Managed age (`~/.local/share/lockd/age`) and update state/logs
+(`~/.local/state/lockd`) deliberately remain — the uninstaller says so,
+and removing them is a manual choice.
 
 ### The icon
 
@@ -248,11 +261,18 @@ cleanup), and temp dirs were hardcoded to `/tmp` (they now honor
 
 | Tool | Package (Debian) | Comes from |
 |---|---|---|
-| `age` | age | encryption |
+| `age` | age | encryption + bootstrap/fallback |
 | `age-keygen` | age | key birth |
 | `shred` | coreutils | wipe semantics |
 | `script` | bsdutils / util-linux | passphrase-via-pty (age reads passphrases from a terminal only) |
 | `tar`, `gzip` | core of any distro | directory archives |
+| `curl` | curl | upstream update checks/downloads (only when update features run) |
+| `sha256sum` | coreutils | upstream release checksum verification (only when updating) |
+
+The installer still expects a bootstrap `age` on the system, but thereafter
+lockd prefers a checksum-verified **managed upstream age** under the user's
+home and falls back to system age if managed age is missing, broken, or
+older.
 
 **Soft** (lockd degrades gracefully; the installer reports and
 suggests):
@@ -261,7 +281,8 @@ suggests):
 |---|---|---|
 | `yad` / `zenity` / `kdialog` | any one | terminal mode only |
 | `wl-clipboard` / `xclip` / `xsel` | any one | "copy public key" offer skipped |
-| `notify-send` | libnotify | notifications skipped |
+| `notify-send` | libnotify | notifications and update failure/legacy-key desktop notice skipped |
+| `crontab` | cron | installer skips background update checks and says so |
 | `xmllint` | libxml2-utils | xml validation skipped (backups still made) |
 | `desktop-file-validate` | desktop-file-utils | validation check skipped |
 
@@ -272,18 +293,29 @@ suggests):
 | `~/.local/bin/lockd` or `~/bin/lockd` | existing lock/unlock/erase aliases |
 | mime type `application/x-age` | existing Thunar actions |
 | bundled hicolor icon | existing Ctrl+Alt+E bindings |
-| two `.desktop` entries (menu + double-click handler) | anything not lockd's |
-| alias block, right-click scripts, service menus | |
-| keybind (openbox / xfconf / gsettings) | |
+| two `.desktop` entries (menu + double-click handler) | user's existing crontab lines |
+| alias block, right-click scripts, service menus | existing config and identity files |
+| keybind (openbox / xfconf / gsettings) | anything not lockd's |
+| managed age under `~/.local/share/lockd/age/` (after verified update) | `/usr/bin/age` and distro packages |
+| one marker-delimited user crontab block (Mon/Thu 09:00) | other scheduled jobs |
+| update log/state under `~/.local/state/lockd/` | |
+
+Installation ends with a summary — bound age origin/version, backend, next
+check schedule, and update log location — plus one desktop notification.
+The plaintext legacy-key check runs during install and reports legacy
+keys with what/why/imperative guidance, without printing secret material.
 
 Everything installed is user-level. Nothing needs root; the only sudo
 in the installer is the optional package install, which asks first.
+Updates never use sudo and never touch `/usr/bin/age`.
 
 ## Baking it into a distro or restore kit
 
 - Put `age` plus one dialog tool plus a clipboard helper in your
   package list; the installer finds whatever it finds and tells the
-  user what it skipped.
+  user what it skipped. If `curl` is available, the installer can also
+  fetch a checksum-verified upstream age at user level; system age stays
+  the bootstrap/fallback.
 - **Gate the wiring on `lockd --selftest`** — and gate on the *exit
   code*, which is exactly why bug #2 above matters.
 - If you vendor the script rather than installing from upstream, that
@@ -294,6 +326,11 @@ in the installer is the optional package install, which asks first.
 - The key never gets born during installation — it happens on the
   user's first run, so the passphrase never passes through anything
   but the user's own hands.
+- Packagers should note that lockd can manage its own user-level age;
+  the system package remains a valid fallback, and lockd never modifies
+  `/usr/bin/age` or uses sudo for updates. The installer may add a
+  marker-delimited user cron block for twice-weekly update checks; the
+  uninstaller removes only that block and keeps managed age and logs.
 
 ## How it was tested without a stack of other desktops
 
@@ -318,18 +355,93 @@ decrypt keeping the source, fast path, directory archive restored
 in place, `--keep`, and the wrong-passphrase case where the original
 must survive).
 
-## Do we track age upstream?
+The v1.1 upstream/update/legacy/installer work follows the same seam
+rule: tests drive the public CLI (`lockd --selftest`, `install.sh
+--selftest`) with isolated `HOME`/`TMPDIR`, fixture age wrappers that
+delegate to captured real `age`/`age-keygen` while reporting chosen
+versions, stubbed `curl`, dialogs, `notify-send`, `crontab`, and
+`uname`, plus fake release JSON/tarballs (matching and mismatched
+checksums). They cover effective-age resolution/fallback, version
+guards, update check/update/sanity/retention/locking, offer dialog
+choices and snooze, update-log rotation/pruning, plaintext and
+once-only encrypted legacy-key notices, and the installer/uninstaller
+roundtrip: managed-age install, legacy notice, summary + one
+notification, single idempotent cron block preserving user lines, and
+uninstall cleanup keeping managed age/logs.
 
-No — and that is deliberate. The real contract is the **age file
-format**, which is frozen and versioned by design (`age-encryption.org/v1`
-in every header): whatever age 1.x locks, age 1.x decrypts, forever.
-Packaging and security tracking are the distro's side of the deal.
-lockd leans on a handful of age CLI behaviors (`-r`, `-p -o`, `-d -i`,
-and passphrases arriving via a real terminal — hence `script(1)`), and
-any drift there fails **loudly at the first dialog**, not silently as
-corrupt files. The selftest re-proves the roundtrip at wiring time, and
-the format has independent implementations (rage and others), so the
-"WILL decrypt" promise has insurance beyond any one distro.
+## How lockd tracks age upstream
+
+Earlier lockd leaned entirely on the distro's `age`, trusting the
+frozen `age-encryption.org/v1` file format as the compatibility
+contract. That format contract still holds — independent implementations
+like rage remain insurance for the "WILL decrypt" promise — but a stale
+distro package creates a safety problem: age 1.4 made post-quantum keys
+the default and warns that legacy-key ciphertext may become
+retroactively decryptable sooner than expected. A user stuck on Debian's
+age 1.2.1 could not use PQ keys or identities and could unknowingly keep
+creating legacy keys, with no notice that a security-relevant upstream
+release existed.
+
+So lockd now manages its own **managed age** from upstream while keeping
+**system age** as fallback:
+
+- **Location and selection**: managed age lives under
+  `~/.local/share/lockd/age/<version>/bin/` (with `age`, `age-keygen`,
+  `age-inspect`, and the upstream license) and a `current` symlink picks
+  the active version. Effective age is the higher semver of managed and
+  system age; managed wins ties. A missing, non-executable, unversioned,
+  or incomplete managed copy is treated as broken, falls back to system
+  age, and logs why. Updates never use sudo and never touch `/usr/bin/age`.
+- **Version guards**: using or decrypting with a post-quantum identity
+  or file requires effective age ≥ 1.3; generating a new key requires
+  ≥ 1.4. On shortfall lockd refuses with plain English naming the
+  requirement, reason, and repair path (`lockd --update-age` /
+  `--check-age`) instead of emitting raw age errors or silently creating
+  legacy keys. Passphrase-only flows stay allowed on older fallback age,
+  and lockd never silently switches to an older sibling managed version.
+- **Checks and offers**: `lockd --check-age` queries GitHub's latest
+  release for `FiloSottile/age` (rejecting prereleases and non-semver
+  tags), reports managed/system/effective/latest versions, and exits `0`
+  up to date, `10` update available, or `1` failed. A newer release in
+  desktop mode shows an update offer with effective/latest versions,
+  release title, short release-notes excerpt, and **Update now / Not now
+  / Details**. "Not now" snoozes that release version in state; scheduled
+  checks suppress snoozed offers while manual checks still report them,
+  and a newer release re-offers. Details opens the upstream release page.
+  Failed checks log the failure and send a calm desktop notification
+  rather than a modal. Normal encrypt/decrypt runs never touch the
+  network.
+- **Verified updates**: `lockd --update-age` selects the upstream asset
+  for OS/architecture (Linux/Darwin/FreeBSD × amd64/arm64/arm; unsupported
+  platforms report clearly and leave active age untouched), requires the
+  release API's SHA-256 `digest`, and verifies the tarball fail-closed.
+  It extracts only `age`, `age-keygen`, `age-inspect`, and `LICENSE`,
+  checks `age --version` matches the release tag, runs a fresh-key
+  encrypt/decrypt roundtrip, then switches `current` atomically. The
+  active and previous two managed versions are retained by semver.
+  A shared `mkdir` lock with stale-pid recovery prevents cron/manual
+  collisions. Every update step is logged to
+  `~/.local/state/lockd/update.log`; past 1 MiB the log rotates to a
+  timestamped gzip archive under `archive/` and only the newest 10
+  archives are kept.
+- **Scheduling and install**: `install.sh` offers (default yes) to
+  install latest managed age and adds one marker-delimited user crontab
+  block running `--check-age` Monday and Thursday at 09:00 local with
+  desktop display context and `LOCKD_SCHEDULED=1`. Re-runs preserve
+  config, identity, user cron lines, and avoid duplicate downloads or
+  blocks. The installer ends with bound age version, backend, next check
+  schedule, and log location plus one `notify-send` call. The uninstaller
+  removes only the cron block and leaves managed age and logs intact.
+- **Legacy keys carry forward**: existing legacy keys and ciphertext keep
+  working; lockd never replaces keys or re-encrypts files automatically
+  and never scans the filesystem for `.age` files. `--check-legacy-keys`
+  inspects only the configured identity plus standard age/sops/rage key
+  locations (no secret material printed) and reports legacy keys with
+  what they are, why post-quantum matters, and the imperative to
+  replace/re-encrypt. `--check-age`/update offers surface the same
+  explanation when upstream 1.4.0+ is relevant. An encrypted legacy
+  lockd identity is noticed once on first unlock, fingerprinted via its
+  public key in state so later runs stay quiet.
 
 ## The Desktop backup and the one notice (2026-09-05)
 
@@ -370,6 +482,8 @@ then restore with hostile metadata → still decrypts — forever.
 |---|---|---|
 | `LOCKD_DIALOG` | force a dialog backend: `yad`, `zenity`, `kdialog`, `tty` | auto: yad → zenity → kdialog → tty |
 | `LOCKD_MAILER` | mailer for the "email it" offer | xdg-email → claws-mail |
+| `LOCKD_SCHEDULED` | set by the installer cron block to mark scheduled update checks (`1` lets a matching snooze suppress the offer) | unset |
+| `LOCKD_INSTALL_MANAGED_AGE` | installer override: `yes`/`no` to skip the managed-age prompt | ask (default yes; non-tty also yes) |
 
-lockd is MIT licensed. Take it, fold it in, make it yours — and if the
-selftest fails, believe it.
+lockd is MIT licensed, maintained by **machiner**. Take it, fold it in,
+make it yours — and if the selftest fails, believe it.
