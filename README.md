@@ -2,7 +2,7 @@
 
 
 Command line: $ lock (whatever), handy right-click in your file manager, or keybind: Ctrl+Alt+E. `age` does the cryptography
-(Debian-packaged, MIT, modern); lockd does the *everything else* — people don't encrypt because 'complicated'. Nah.
+(MIT, modern; lockd can manage a verified upstream age at user level, with system age as fallback); lockd does the *everything else* — people don't encrypt because 'complicated'. Nah.
 
 [![lockd command line — click to play](cmdlnlockd_t35.jpg)](https://github.com/user-attachments/assets/43247bdc-fa3a-42a3-826e-e79db5341cc5)
 
@@ -12,6 +12,9 @@ lockd somedir                → the directory becomes one archive, locked
 lockd -d thing.age           → unlock it
 lockd --keep                 → encrypt but never wipe the originals
 lockd --fast                 → this run: no offers, just lock it
+lockd --check-age            → is a newer upstream age available? (0/10/1)
+lockd --update-age           → fetch, verify, install managed upstream age
+lockd --check-legacy-keys    → inspect known plaintext keys (legacy = 10)
 lockd --selftest             → prove the roundtrip + the plumbing, headless
 ```
 
@@ -124,9 +127,58 @@ bindsym $mod+Ctrl+e exec ~/.local/bin/lockd
 KDE: System Settings → Shortcuts → add Custom Shortcut → command
 `~/.local/bin/lockd`, trigger Ctrl+Alt+E.
 
+## age, updates, and legacy keys
+
+lockd prefers a **managed upstream age** under
+`~/.local/share/lockd/age/`. The newer of managed and system age is used;
+managed wins ties, and a broken managed copy falls back to system age with
+the reason logged. Updates never use sudo.
+
+`lockd --check-age` reports managed, system, effective, and latest upstream
+versions. Exit codes: `0` up to date, `10` update available, `1` check
+failed. From the desktop, a newer release offers **Update now / Not now /
+Details**. **Not now** snoozes that release for scheduled checks; a newer
+release re-opens the offer. Manual checks still report a snoozed release.
+
+`lockd --update-age` downloads the platform release, verifies the published
+SHA-256 checksum, sanity-checks the binaries, then switches `current`
+atomically. It keeps the active plus previous two managed versions. Update
+actions are logged to `~/.local/state/lockd/update.log`; past 1 MiB the log
+rotates to a compressed archive and the newest 10 archives are kept.
+
+Existing legacy keys and their files keep working. age 1.4 made post-quantum
+keys the default and warns that legacy-key ciphertext may become
+retroactively decryptable sooner than expected. lockd never replaces keys or
+re-encrypts files automatically. It explains what a legacy key is, why
+post-quantum matters, and the imperative to replace/re-encrypt: in update
+checks/offers when upstream 1.4.0+ is relevant, and once when an encrypted
+legacy identity is first unlocked. `lockd --check-legacy-keys` inspects only
+the configured identity plus standard age/sops/rage key locations — no
+filesystem scan, no secret material printed — and exits `10` if a legacy
+plaintext key is found.
+
+## Installer and scheduled checks
+
+`install.sh` installs the lockd command and desktop integrations, offers to
+install or update managed age (default yes), runs the plaintext legacy-key
+check, and adds one marker-delimited user crontab block for checks every
+**Monday and Thursday at 09:00 local** with desktop display context. Re-running
+preserves your config, identity, and existing cron lines. `uninstall.sh`
+removes only lockd's cron block and leaves managed age and logs intact.
+
+The installer ends with the bound age version, backend, next check schedule,
+and update log location, plus a desktop notification.
+
+```sh
+lockd --selftest        # crypto roundtrip + update/legacy plumbing
+./install.sh --selftest # installer/uninstaller in an isolated temp HOME
+```
+
 ## Requirements
 
-`age`, `shred`, `script` — hard requirements, in every distro's repos.
+`age`, `shred`, `script` — hard requirements, in every distro's repos for
+install/bootstrap and fallback. After that, lockd can install and prefer a
+newer checksum-verified managed upstream age under your home directory.
 Everything else is soft and the installer says what it found: a dialog
 tool (`yad`/`zenity`/`kdialog`), a clipboard helper (`wl-clipboard`/
 `xclip`/`xsel`), `libnotify` for the notifications. Missing the soft
@@ -151,4 +203,4 @@ level. And in george, lockd is a chip: one line in `buttons.toml`.
 
 ## License
 
-MIT
+MIT. Maintained by **machiner**.
