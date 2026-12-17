@@ -263,6 +263,84 @@ age_identity_is_pq() {  # $1 = plaintext identity file -> rc 0 if PQ secret key
     grep -q 'AGE-SECRET-KEY-PQ-' "$1" 2>/dev/null
 }
 
+key_file_kind() {  # $1 = known key path -> encrypted|post-quantum|legacy; rc 1 unknown
+    [[ -f "$1" && -r "$1" ]] || return 1
+    if grep -aqm1 'age-encryption.org/' "$1" 2>/dev/null; then
+        printf 'encrypted'
+    elif grep -aq 'AGE-SECRET-KEY-PQ-' "$1" 2>/dev/null; then
+        printf 'post-quantum'
+    elif grep -aq 'AGE-SECRET-KEY-' "$1" 2>/dev/null; then
+        printf 'legacy'
+    else
+        return 1
+    fi
+}
+
+legacy_key_what_why() {  # never prints secret material
+    cat <<'EOF'
+What it is: a legacy age key. age 1.4 made post-quantum keys the default; keys created before then are legacy.
+Why it matters: files encrypted to legacy keys may become retroactively decryptable sooner than expected. Post-quantum keys are the safer default.
+What to do now: replace this legacy key with a post-quantum key and re-encrypt the files that use it. lockd keeps existing keys and files working, and will not replace keys or rewrite files automatically.
+EOF
+}
+
+known_plaintext_key_paths() {  # configured identity + standard spots only (no scan)
+    local id; id=$(identity_path)
+    printf '%s\n' "$id"
+    printf '%s\n' "${STANDARD_KEY_SPOTS[@]}"
+}
+
+maybe_notice_encrypted_legacy() {  # $1 = unlocked temp identity; stderr only
+    local kind
+    kind=$(key_file_kind "$1") || return 0
+    [[ "$kind" == "legacy" ]] || return 0
+    local pub="" fp="" state="$STATE_DIR/legacy-key-noticed"
+    pub=$("${EFF_AGE_KEYGEN:-age-keygen}" -y "$1" 2>/dev/null) || pub=""
+    if [[ -z "$pub" ]]; then
+        {
+            printf 'Legacy age key notice:\n'
+            legacy_key_what_why
+        } >&2
+        return 0
+    fi
+    fp=$(printf '%s' "$pub" | sha256sum | awk '{print $1}')
+    if [[ -f "$state" ]] && grep -qxF "$fp" "$state" 2>/dev/null; then
+        return 0
+    fi
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s\n' "$fp" >> "$state" 2>/dev/null || true
+    log_msg "legacy-key notice: encrypted lockd identity uses a legacy age key"
+    {
+        printf 'Legacy age key notice:\n'
+        legacy_key_what_why
+    } >&2
+    notify "Legacy age key notice: replace this legacy key with a post-quantum key and re-encrypt its files. Existing files still work; lockd will not rewrite anything automatically."
+    return 0
+}
+
+do_check_legacy_keys() {  # --check-legacy-keys: inspect known plaintext keys only
+    local p kind found=0 seen=$'\n'
+    while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        case "$seen" in *$'\n'"$p"$'\n'*) continue ;; esac
+        seen+="$p"$'\n'
+        [[ -f "$p" && -r "$p" ]] || continue
+        kind=$(key_file_kind "$p") || continue
+        case "$kind" in
+            legacy)
+                found=1
+                say "legacy age key: $p"
+                legacy_key_what_why ;;
+            post-quantum)
+                say "post-quantum age key: $p" ;;
+            encrypted)
+                : ;;  # passphrase-locked identity is noticed at first unlock
+        esac
+    done < <(known_plaintext_key_paths)
+    if (( found == 1 )); then return 10; fi
+    return 0
+}
+
 latest_release_lookup() {  # sets RELEASE_JSON / RELEASE_* / RELEASE_ERROR
     RELEASE_JSON=""; RELEASE_TAG=""; RELEASE_VERSION=""; RELEASE_ERROR=""
     RELEASE_TITLE=""; RELEASE_URL=""; RELEASE_BODY=""; RELEASE_EXCERPT=""
@@ -415,6 +493,14 @@ do_check_age() {  # --check-age: synchronous upstream check; no update offer yet
         return 1
     fi
     local latest="$RELEASE_VERSION"
+    local legacy_note="" legacy_offer="" lrc=0
+    ver_cmp "$latest" "1.4.0" || lrc=$?
+    if (( lrc == 0 || lrc == 1 )); then
+        legacy_note="age 1.4+ makes post-quantum keys the default. Files encrypted to legacy keys may become retroactively decryptable sooner; replace legacy keys with post-quantum keys and re-encrypt their files. lockd will not replace keys or re-encrypt files automatically."
+        legacy_offer="
+
+Legacy-key note: $legacy_note"
+    fi
 
     if [[ -n "$AGE_MANAGED_VERSION" ]]; then
         say "managed age:     $AGE_MANAGED_VERSION ($AGE_MANAGED_NOTE)"
@@ -428,6 +514,10 @@ do_check_age() {  # --check-age: synchronous upstream check; no update offer yet
     fi
     say "effective age:   $EFF_AGE_ORIGIN $EFF_AGE_VERSION ($EFF_AGE)"
     say "latest upstream: $latest"
+    if [[ -n "$legacy_note" ]]; then
+        say "legacy-key note: $legacy_note"
+        log_msg "update check: legacy-key explanation shown for upstream $latest"
+    fi
 
     local rc=0
     ver_cmp "$EFF_AGE_VERSION" "$latest" || rc=$?
@@ -454,7 +544,7 @@ do_check_age() {  # --check-age: synchronous upstream check; no update offer yet
 Effective age: $EFF_AGE_ORIGIN $EFF_AGE_VERSION
 Latest upstream: $latest
 Release: $RELEASE_TITLE
-Why it matters: $RELEASE_EXCERPT
+Why it matters: $RELEASE_EXCERPT$legacy_offer
 
 Update now installs the verified upstream release.
 Details opens the release page.
@@ -937,6 +1027,7 @@ unlock_identity() {
     # or wrong-file identities instead of failing later, mid-flow
     grep -q "AGE-SECRET-KEY-" "$tmpid" \
         || { shred -uzn1 "$tmpid" 2>/dev/null; rm -rf "$wdir"; die "identity file is not a valid age key"; }
+    maybe_notice_encrypted_legacy "$tmpid" || true
     printf '%s' "$tmpid"
 }
 
@@ -1069,6 +1160,10 @@ lockd — lazy, kind encryption (age underneath)
                            exit 0 = up to date, 10 = update available, 1 = failed
   lockd --update-age       fetch, verify and install the latest upstream age
                            at user level (never uses sudo)
+  lockd --check-legacy-keys inspect known plaintext age keys (configured
+                           identity + standard spots) for legacy keys;
+                           exit 10 = legacy found, 0 = none/PQ only, never
+                           prints secret material or scans for .age files
   lockd --selftest          crypto roundtrip + backend/clipboard checks, headless
 
 Wipe rule: originals are shredded BY DEFAULT, but only after the
@@ -1897,6 +1992,104 @@ EOF
         && [[ ! -e "$ih/.local/share/lockd/age/1.4.0" ]] \
         || { echo "FAIL: Update now failure: rc=$v_rc $(cat "$v/update-bad.out")"; return 1; }
 
+    # --- legacy-key notices (ticket 06): plaintext legacy/PQ inspection,
+    # no secret material or stray scan, legacy files still decrypt, encrypted
+    # legacy identity notices once, check-age/offer explains age 1.4+
+    local lk="$t/legacy" lk_rc lk_before lk_after lk_pub lk_wrap
+    mkdir -p "$lk" "$lk/tmp1" "$lk/tmp2" "$lk/scan"
+    printf 'legacy keyed payload\n' > "$lk/src1.txt"
+    printf 'second legacy payload\n' > "$lk/src2.txt"
+    lk_wrap="$lk/legacy-key.txt"
+    "$real_keygen" -o "$lk_wrap" >/dev/null 2>&1 \
+        || { echo "FAIL: could not build legacy key fixture"; return 1; }
+    lk_pub=$("$real_keygen" -y "$lk_wrap")
+    "$real_age" -r "$lk_pub" -o "$lk/src1.txt.age" "$lk/src1.txt" \
+        && "$real_age" -r "$lk_pub" -o "$lk/src2.txt.age" "$lk/src2.txt" \
+        || { echo "FAIL: could not encrypt legacy fixtures"; return 1; }
+    rm -f "$lk/src1.txt" "$lk/src2.txt"
+    mkdir -p "$lk/h-legacy/.config/lockd"
+    lk_wrap=$(printf '%q -p -o %q %q' "$real_age" \
+        "$lk/h-legacy/.config/lockd/identity.txt" "$lk/legacy-key.txt")
+    printf 'legacypw\nlegacypw\n' | script -qfec "$lk_wrap" /dev/null >/dev/null 2>&1 \
+        || { echo "FAIL: could not build encrypted legacy identity fixture"; return 1; }
+    chmod 600 "$lk/h-legacy/.config/lockd/identity.txt"
+    shred -uzn1 "$lk/legacy-key.txt" 2>/dev/null || true
+
+    lk_before=$(sha256sum "$lk/h-legacy/.config/lockd/identity.txt" | awk '{print $1}')
+    if printf 'legacypw\nlegacypw\nn\nn\n' | env HOME="$lk/h-legacy" \
+        PATH="$r/sys140:$PATH" LOCKD_DIALOG=tty TMPDIR="$lk/tmp1" \
+        "$0" -d "$lk/src1.txt.age" >"$lk/first.out" 2>&1; then lk_rc=0; else lk_rc=$?; fi
+    [[ "$lk_rc" -eq 0 ]] && grep -q "legacy keyed payload" "$lk/src1.txt" \
+        && grep -qi "legacy age key" "$lk/first.out" \
+        && grep -qi "post-quantum" "$lk/first.out" \
+        && grep -qi "replace" "$lk/first.out" \
+        && grep -qi "re-encrypt" "$lk/first.out" \
+        && [[ -s "$lk/h-legacy/.local/state/lockd/legacy-key-noticed" ]] \
+        && [[ "$(wc -l < "$lk/h-legacy/.local/state/lockd/legacy-key-noticed")" -eq 1 ]] \
+        || { echo "FAIL: first encrypted legacy unlock notice: rc=$lk_rc $(cat "$lk/first.out")"; return 1; }
+    lk_after=$(sha256sum "$lk/h-legacy/.config/lockd/identity.txt" | awk '{print $1}')
+    [[ "$lk_before" == "$lk_after" ]] \
+        || { echo "FAIL: legacy identity was modified automatically"; return 1; }
+    if printf 'legacypw\nlegacypw\nn\nn\n' | env HOME="$lk/h-legacy" \
+        PATH="$r/sys140:$PATH" LOCKD_DIALOG=tty TMPDIR="$lk/tmp2" \
+        "$0" -d "$lk/src2.txt.age" >"$lk/second.out" 2>&1; then lk_rc=0; else lk_rc=$?; fi
+    [[ "$lk_rc" -eq 0 ]] && grep -q "second legacy payload" "$lk/src2.txt" \
+        && ! grep -qi "legacy age key" "$lk/second.out" \
+        && [[ "$(wc -l < "$lk/h-legacy/.local/state/lockd/legacy-key-noticed")" -eq 1 ]] \
+        || { echo "FAIL: second encrypted legacy unlock was not quiet: rc=$lk_rc $(cat "$lk/second.out")"; return 1; }
+
+    # plaintext inspection helper: configured identity + standard spots,
+    # legacy/PQ detection, no secret material, no filesystem-wide scan
+    local ph="$lk/h-plain"
+    mkdir -p "$ph/.config/age" "$ph/.config/sops/age" "$ph/.config/lockd"
+    printf 'AGE-SECRET-KEY-1FIXTURELEGACYSECRET\n' > "$ph/.config/age/keys.txt"
+    printf 'AGE-SECRET-KEY-PQ-1FIXTUREPQSECRET\n' > "$ph/.config/sops/age/keys.txt"
+    printf 'AGE-SECRET-KEY-1FIXTURECONFIGUREDSECRET\n' > "$ph/.config/lockd/custom-key.txt"
+    printf 'identity_path=%s\n' "$ph/.config/lockd/custom-key.txt" > "$ph/.config/lockd/config"
+    printf 'AGE-SECRET-KEY-1FIXTURESHOULDNOTSCAN\n' > "$lk/scan/stray.age"
+    if env HOME="$ph" LOCKD_DIALOG=tty "$0" --check-legacy-keys >"$lk/check-legacy.out" 2>&1; then lk_rc=0; else lk_rc=$?; fi
+    [[ "$lk_rc" -eq 10 ]] \
+        && grep -qF "$ph/.config/age/keys.txt" "$lk/check-legacy.out" \
+        && grep -qF "$ph/.config/lockd/custom-key.txt" "$lk/check-legacy.out" \
+        && grep -qF "$ph/.config/sops/age/keys.txt" "$lk/check-legacy.out" \
+        && grep -qi "legacy age key" "$lk/check-legacy.out" \
+        && grep -qi "post-quantum age key" "$lk/check-legacy.out" \
+        && grep -qi "replace" "$lk/check-legacy.out" \
+        && grep -qi "re-encrypt" "$lk/check-legacy.out" \
+        && ! grep -q "FIXTURELEGACYSECRET\|FIXTUREPQSECRET\|FIXTURECONFIGUREDSECRET\|FIXTURESHOULDNOTSCAN" "$lk/check-legacy.out" \
+        && ! grep -q "stray.age" "$lk/check-legacy.out" \
+        || { echo "FAIL: plaintext legacy/PQ inspection: rc=$lk_rc $(cat "$lk/check-legacy.out")"; return 1; }
+
+    local pqh="$lk/h-pqonly"
+    mkdir -p "$pqh/.config/age"
+    printf 'AGE-SECRET-KEY-PQ-1FIXTUREPQONLYSECRET\n' > "$pqh/.config/age/keys.txt"
+    if env HOME="$pqh" LOCKD_DIALOG=tty "$0" --check-legacy-keys >"$lk/check-pq.out" 2>&1; then lk_rc=0; else lk_rc=$?; fi
+    [[ "$lk_rc" -eq 0 ]] && grep -qi "post-quantum age key" "$lk/check-pq.out" \
+        && ! grep -qi "legacy age key" "$lk/check-pq.out" \
+        && ! grep -q "FIXTUREPQONLYSECRET" "$lk/check-pq.out" \
+        || { echo "FAIL: plaintext PQ-only inspection: rc=$lk_rc $(cat "$lk/check-pq.out")"; return 1; }
+
+    # --check-age and the GUI update offer explain legacy keys for 1.4+
+    local lch="$lk/h-check"
+    _selftest_managed_age "$lch" 1.2.1 "$real_age" "$real_keygen"
+    if env HOME="$lch" PATH="$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-good.json" CURL_TARBALL="$u/good.tar.gz" \
+        LOCKD_DIALOG=tty "$0" --check-age >"$lk/checkage.out" 2>&1; then lk_rc=0; else lk_rc=$?; fi
+    [[ "$lk_rc" -eq 10 ]] \
+        && grep -qi "legacy key" "$lk/checkage.out" \
+        && grep -qi "post-quantum" "$lk/checkage.out" \
+        && grep -qi "re-encrypt" "$lk/checkage.out" \
+        || { echo "FAIL: --check-age missing legacy explanation: $(cat "$lk/checkage.out")"; return 1; }
+    if env HOME="$lch" PATH="$v/dialog:$v/open:$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-good.json" CURL_TARBALL="$u/good.tar.gz" \
+        LOCKD_DIALOG=zenity ZENITY_CHOICE=details ZENITY_ARGS="$lk/args-offer" \
+        XDG_OPEN_OUT="$lk/open-offer" "$0" --check-age >"$lk/checkage-gui.out" 2>&1; then lk_rc=0; else lk_rc=$?; fi
+    [[ "$lk_rc" -eq 10 ]] && [[ -f "$lk/args-offer" ]] \
+        && grep -qi "legacy key" "$lk/args-offer" \
+        && grep -qi "post-quantum" "$lk/args-offer" \
+        && grep -qi "re-encrypt" "$lk/args-offer" \
+        || { echo "FAIL: offer missing legacy explanation: $(cat "$lk/checkage-gui.out") args=$(cat "$lk/args-offer" 2>/dev/null)"; return 1; }
+
     # --- update log: past 1 MB rotates to a gzipped archive and keeps 10
     local lh="$r/h-log" ld="$r/h-log/.local/state/lockd" lnew
     mkdir -p "$ld/archive"
@@ -1922,7 +2115,7 @@ EOF
         || { echo "FAIL: rotated log content lost"; return 1; }
     grep -q "effective age:" "$ld/update.log" \
         || { echo "FAIL: effective age selection not logged"; return 1; }
-    echo "selftest: PASS (file + directory roundtrips, wipe semantics, backend walk, clipboard chain, ctx scripts, real-flow decrypt + zero residue, backup-restore incl. hostile metadata, one-offs + receipt book + inspect, effective age resolution/fallback, update log rotation, version guard, update check, apply update, update offer/snooze)"
+    echo "selftest: PASS (file + directory roundtrips, wipe semantics, backend walk, clipboard chain, ctx scripts, real-flow decrypt + zero residue, backup-restore incl. hostile metadata, one-offs + receipt book + inspect, effective age resolution/fallback, update log rotation, version guard, update check, apply update, update offer/snooze, legacy-key notices)"
 }
 
 pick_files() {  # -> paths on stdout (empty on cancel)
@@ -2522,6 +2715,10 @@ main() {
             --update-age)
                 set +e
                 do_update_age
+                exit $? ;;
+            --check-legacy-keys)
+                set +e
+                do_check_legacy_keys
                 exit $? ;;
             --print-backend) dlg_backend; printf '%s\n' "$DLG"; exit 0 ;;
             --print-age) age_resolve || die "$EFF_AGE_ERROR"

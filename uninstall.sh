@@ -8,6 +8,9 @@ PURGE=0
 
 say() { printf '%s\n' "$*"; }
 
+CRON_BEGIN="# >>> lockd update checks >>>"
+CRON_END="# <<< lockd update checks <<<"
+
 say "== lockd uninstall"
 
 rm -fv "$HOME/.local/bin/lockd" "$HOME/bin/lockd"
@@ -38,6 +41,31 @@ remove_aliases() {
     say "removed: alias block (backup: $ba.bak-lockd-uninstall)"
 }
 remove_aliases
+
+remove_cron() {
+    # remove only lockd's marker block; every other crontab line stays intact
+    command -v crontab >/dev/null 2>&1 || return 0
+    local existing
+    existing=$(crontab -l 2>/dev/null || true)
+    [[ -n "$existing" ]] || { say "cron: no lockd block"; return 0; }
+    if ! grep -qF "$CRON_BEGIN" <<<"$existing"; then
+        say "cron: no lockd block"
+        return 0
+    fi
+    local stripped
+    stripped=$(printf '%s\n' "$existing" | awk -v b="$CRON_BEGIN" -v e="$CRON_END" '
+        $0 == b { skip=1; next }
+        $0 == e { skip=0; next }
+        !skip { print }
+    ')
+    if [[ -n "$stripped" ]]; then
+        printf '%s\n' "$stripped" | crontab - 2>/dev/null || true
+    else
+        crontab -r 2>/dev/null || printf '' | crontab - 2>/dev/null || true
+    fi
+    say "removed: lockd update check cron block"
+}
+remove_cron
 
 remove_fm_ctx() {
     # the same three files in each manager's scripts dir; rm -f is quiet
@@ -159,5 +187,6 @@ if [[ $PURGE -eq 1 ]]; then
 else
     say "kept: ~/.config/lockd/ (your key). Remove it with: $0 --purge"
 fi
+say "kept: managed age (~/.local/share/lockd/age) and update logs (~/.local/state/lockd)"
 
 say "done. encrypted *.age files elsewhere are untouched (they are just files)."

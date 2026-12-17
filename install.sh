@@ -10,6 +10,9 @@ set -euo pipefail
 BINDIR=""; TARGET="lockd"
 SRC_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 UCA="${HOME}/.config/Thunar/uca.xml"
+CRON_BEGIN="# >>> lockd update checks >>>"
+CRON_END="# <<< lockd update checks <<<"
+CRON_SUMMARY="not scheduled (no crontab)"
 
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -148,6 +151,98 @@ install_bin() {
     cp -f "$SRC_DIR/lockd" "$BINDIR/lockd"
     chmod +x "$BINDIR/lockd"
     say "installed: $BINDIR/lockd"
+}
+
+install_managed_age() {
+    step "managed age (upstream, user-level)"
+    local choice="${LOCKD_INSTALL_MANAGED_AGE:-}"
+    if [[ -z "$choice" ]]; then
+        if [[ -t 0 ]]; then
+            local a
+            read -r -p "Fetch and install the latest upstream age now? [Y/n] " a || a=y
+            choice="${a:-y}"
+        else
+            choice=y
+        fi
+    fi
+    case "$choice" in
+        n|N|no|NO|0|false|FALSE)
+            say "  skipped managed age (system age remains available)"
+            return 0 ;;
+    esac
+    say "  fetching/verifying latest upstream age (user-level, no sudo)..."
+    if "$BINDIR/lockd" --update-age; then
+        say "  managed age ready"
+    else
+        say "  WARN: managed age update failed - system age remains available"
+    fi
+}
+
+install_legacy_check() {
+    step "legacy-key check"
+    local out="" rc=0
+    if out=$("$BINDIR/lockd" --check-legacy-keys 2>&1); then rc=0; else rc=$?; fi
+    case "$rc" in
+        10)
+            printf '%s\n' "$out"
+            say "Legacy key found - follow the imperative above. lockd keeps existing keys and files working and never replaces or auto-re-encrypts them." ;;
+        0)
+            [[ -n "$out" ]] && printf '%s\n' "$out"
+            say "no legacy plaintext keys found (an encrypted lockd identity is checked on first unlock)." ;;
+        *)
+            say "WARN: legacy-key check failed (exit $rc)" ;;
+    esac
+    return 0
+}
+
+strip_cron_block() {
+    awk -v b="$CRON_BEGIN" -v e="$CRON_END" '
+        $0 == b { skip=1; next }
+        $0 == e { skip=0; next }
+        !skip { print }
+    '
+}
+
+install_cron() {
+    step "update checks (Monday + Thursday 09:00 local)"
+    CRON_SUMMARY="not scheduled (no crontab)"
+    if ! command -v crontab >/dev/null 2>&1; then
+        say "  crontab not installed - skipped background checks"
+        return 0
+    fi
+    local existing="" stripped="" block new env_line
+    local -a envs=("LOCKD_SCHEDULED=1" "DISPLAY=${DISPLAY:-:0}")
+    [[ -n "${WAYLAND_DISPLAY:-}" ]] && envs+=("WAYLAND_DISPLAY=$WAYLAND_DISPLAY")
+    [[ -n "${XDG_RUNTIME_DIR:-}" ]] && envs+=("XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+    [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && envs+=("DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS")
+    env_line="${envs[*]}"
+    block=$(cat <<EOF
+$CRON_BEGIN
+0 9 * * 1 $env_line $BINDIR/lockd --check-age
+0 9 * * 4 $env_line $BINDIR/lockd --check-age
+$CRON_END
+EOF
+)
+    existing=$(crontab -l 2>/dev/null || true)
+    if [[ -n "$existing" ]]; then
+        stripped=$(printf '%s\n' "$existing" | strip_cron_block)
+    fi
+    if [[ -n "$stripped" ]]; then
+        new="$stripped"$'\n'"$block"
+    else
+        new="$block"
+    fi
+    if [[ "$new" == "$existing" ]]; then
+        say "  update-check cron block already present"
+        CRON_SUMMARY="Monday & Thursday 09:00 local"
+        return 0
+    fi
+    if printf '%s\n' "$new" | crontab - 2>/dev/null; then
+        say "  scheduled: Monday + Thursday 09:00 local (marker block)"
+        CRON_SUMMARY="Monday & Thursday 09:00 local"
+    else
+        say "  WARN: could not update crontab - background checks not scheduled"
+    fi
 }
 
 install_mime() {
@@ -518,11 +613,211 @@ summary() {
     say "  double-click *.age          -> passphrase -> opened"
     say "  keybind:   Ctrl+Alt+E        -> quick-lock (openbox/xfce/gnome; see README)"
     say "  keys:      ~/.config/lockd/  (created on first run)"
+    local age_origin="unknown" age_version="unknown" age_path="not found" age_line=""
+    if age_line=$("$BINDIR/lockd" --print-age 2>/dev/null); then
+        read -r age_origin age_version age_path <<<"$age_line"
+    fi
+    say "  bound age:     $age_origin $age_version${age_path:+ ($age_path)}"
+    say "  backend:       $age_origin age ${age_version}"
+    say "  next check:    ${CRON_SUMMARY}"
+    say "  update log:    ${HOME}/.local/state/lockd/update.log"
     say "The original is wiped after verification - see the README, --keep opts out."
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -t 10000 "lockd installed" \
+            "age ${age_origin} ${age_version}; next check: ${CRON_SUMMARY}; log: ${HOME}/.local/state/lockd/update.log" \
+            2>/dev/null || true
+    fi
 }
+
+do_selftest() {
+    local t; t=$(mktemp -d "${TMPDIR:-/tmp}/lockd-install-selftest.XXXXXX")
+    trap "set +e; rm -rf '$t'" EXIT
+    local home="$t/home" tmp="$t/tmp" stubs="$t/stubs"
+    mkdir -p "$home" "$tmp" "$stubs"
+    local real_age real_keygen
+    real_age=$(command -v age) || { echo "FAIL: age not installed"; return 1; }
+    real_keygen=$(command -v age-keygen) || { echo "FAIL: age-keygen not installed"; return 1; }
+
+    cat > "$stubs/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+  -m) echo x86_64 ;;
+  *)  echo Linux ;;
+esac
+EOF
+    cat > "$stubs/curl" <<'EOF'
+#!/bin/sh
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -H|-A|--connect-timeout|--max-time) shift 2 ;;
+    --) shift ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[ -n "${CURL_TRACE:-}" ] && printf '%s\n' "$url" >> "$CURL_TRACE"
+if [ -n "$out" ]; then cp "$CURL_TARBALL" "$out"; else cat "$CURL_API"; fi
+EOF
+    cat > "$stubs/crontab" <<'EOF'
+#!/bin/sh
+f="${CRONTAB_FILE:?}"
+case "${1:-}" in
+  -l) if [ -f "$f" ]; then cat "$f"; else exit 1; fi ;;
+  -r) rm -f "$f"; exit 0 ;;
+  -) cat > "$f" ;;
+  *) exit 2 ;;
+esac
+EOF
+    cat > "$stubs/notify-send" <<'EOF'
+#!/bin/sh
+[ -n "${NOTIFY_OUT:-}" ] && printf '%s\n' "$*" >> "$NOTIFY_OUT"
+exit 0
+EOF
+    printf '#!/bin/sh\nexit 1\n' > "$stubs/gsettings"
+    printf '#!/bin/sh\nexit 1\n' > "$stubs/xfconf-query"
+    chmod +x "$stubs/uname" "$stubs/curl" "$stubs/crontab" \
+        "$stubs/notify-send" "$stubs/gsettings" "$stubs/xfconf-query"
+
+    local top="age-v1.4.0-linux-amd64" pkg="$t/pkg"
+    mkdir -p "$pkg/$top"
+    cat > "$pkg/$top/age" <<EOF
+#!/bin/sh
+if [ "\$1" = "--version" ]; then echo 1.4.0; exit 0; fi
+exec "$real_age" "\$@"
+EOF
+    cat > "$pkg/$top/age-keygen" <<EOF
+#!/bin/sh
+if [ "\$1" = "--version" ]; then echo 1.4.0; exit 0; fi
+exec "$real_keygen" "\$@"
+EOF
+    printf '#!/bin/sh\necho "age-inspect fixture $*"\n' > "$pkg/$top/age-inspect"
+    printf 'fixture upstream license\n' > "$pkg/$top/LICENSE"
+    chmod +x "$pkg/$top/age" "$pkg/$top/age-keygen" "$pkg/$top/age-inspect"
+    tar -C "$pkg" -czf "$t/release.tar.gz" "$top" \
+        || { echo "FAIL: could not build installer fixture tarball"; return 1; }
+    local digest; digest=$(sha256sum "$t/release.tar.gz" | awk '{print $1}')
+    cat > "$t/release.json" <<EOF
+{
+  "tag_name": "v1.4.0",
+  "name": "age v1.4.0 fixture release",
+  "html_url": "https://github.com/FiloSottile/age/releases/tag/v1.4.0",
+  "prerelease": false,
+  "body": "post-quantum by default",
+  "assets": [
+    {
+      "name": "age-v1.4.0-linux-arm64.tar.gz",
+      "digest": "sha256:$(printf '0%.0s' {1..64})",
+      "browser_download_url": "https://example.invalid/arm64"
+    },
+    {
+      "name": "$top.tar.gz",
+      "digest": "sha256:$digest",
+      "browser_download_url": "https://example.invalid/$top.tar.gz"
+    }
+  ]
+}
+EOF
+
+    local cron="$t/crontab.txt"
+    cat > "$cron" <<'EOF'
+MAILTO=""
+0 3 * * * /usr/local/bin/backup --quiet
+# user comment stays
+EOF
+    mkdir -p "$home/.config/age" "$home/.config/lockd" "$home/.cache" "$t/run"
+    printf 'AGE-SECRET-KEY-1INSTALLERLEGACYFIXTURESECRET\n' > "$home/.config/age/keys.txt"
+    printf 'fast_path=0\n' > "$home/.config/lockd/config"
+    printf 'AGE-SECRET-KEY-PQ-1INSTALLERIDENTITYFIXTURESECRET\n' > "$home/.config/lockd/identity.txt"
+    local cfg_hash id_hash
+    cfg_hash=$(sha256sum "$home/.config/lockd/config" | awk '{print $1}')
+    id_hash=$(sha256sum "$home/.config/lockd/identity.txt" | awk '{print $1}')
+    local install="$SRC_DIR/install.sh" uninstall="$SRC_DIR/uninstall.sh"
+    local trace="$t/curl.trace" notify="$t/notify.out" rc
+    : > "$trace"; : > "$notify"
+
+    if env HOME="$home" TMPDIR="$tmp" XDG_CONFIG_HOME="$home/.config" \
+        XDG_CACHE_HOME="$home/.cache" XDG_CURRENT_DESKTOP= \
+        PATH="$stubs:$PATH" CURL_API="$t/release.json" \
+        CURL_TARBALL="$t/release.tar.gz" CURL_TRACE="$trace" \
+        CRONTAB_FILE="$cron" NOTIFY_OUT="$notify" DISPLAY=:0 \
+        XDG_RUNTIME_DIR="$t/run" "$install" >"$t/install1.out" 2>&1; then rc=0; else rc=$?; fi
+    [[ "$rc" -eq 0 ]] || { echo "FAIL: installer run exit $rc: $(cat "$t/install1.out")"; return 1; }
+    [[ -x "$home/.local/bin/lockd" ]] || { echo "FAIL: lockd binary not installed"; return 1; }
+    [[ "$(readlink "$home/.local/share/lockd/age/current" 2>/dev/null)" == "1.4.0" ]] \
+        && [[ -x "$home/.local/share/lockd/age/1.4.0/bin/age" ]] \
+        || { echo "FAIL: managed age not installed by installer: $(cat "$t/install1.out")"; return 1; }
+    grep -qi "legacy age key" "$t/install1.out" \
+        && grep -qi "post-quantum" "$t/install1.out" \
+        && grep -qi "re-encrypt" "$t/install1.out" \
+        && grep -qF "$home/.config/age/keys.txt" "$t/install1.out" \
+        && ! grep -q "INSTALLERLEGACYFIXTURESECRET\|INSTALLERIDENTITYFIXTURESECRET" "$t/install1.out" \
+        || { echo "FAIL: installer legacy-key notice: $(cat "$t/install1.out")"; return 1; }
+    grep -q "bound age:.*managed 1\.4\.0" "$t/install1.out" \
+        && grep -q "backend:.*managed" "$t/install1.out" \
+        && grep -q "next check:.*Monday.*Thursday.*09:00" "$t/install1.out" \
+        && grep -q "update log:.*\.local/state/lockd/update.log" "$t/install1.out" \
+        || { echo "FAIL: installer summary incomplete: $(cat "$t/install1.out")"; return 1; }
+    grep -qF 'MAILTO=""' "$cron" \
+        && grep -qF '0 3 * * * /usr/local/bin/backup --quiet' "$cron" \
+        && grep -qF '# user comment stays' "$cron" \
+        && [[ "$(grep -cF '# >>> lockd update checks >>>' "$cron")" -eq 1 ]] \
+        && [[ "$(grep -cF '# <<< lockd update checks <<<' "$cron")" -eq 1 ]] \
+        && grep -qE '^0 9 \* \* 1 .*LOCKD_SCHEDULED=1.*DISPLAY=:0.*lockd --check-age$' "$cron" \
+        && grep -qE '^0 9 \* \* 4 .*LOCKD_SCHEDULED=1.*DISPLAY=:0.*lockd --check-age$' "$cron" \
+        && [[ "$(grep -c -- '--check-age' "$cron")" -eq 2 ]] \
+        || { echo "FAIL: installer cron block: $(cat "$cron")"; return 1; }
+    [[ "$(wc -l < "$notify")" -eq 1 ]] \
+        && grep -q "lockd installed" "$notify" && grep -q "1\.4\.0" "$notify" \
+        || { echo "FAIL: installer notification: $(cat "$notify")"; return 1; }
+
+    # idempotent re-run: cron unchanged, no duplicate managed age or download,
+    # config/identity preserved
+    local cron_before; cron_before=$(cat "$cron")
+    if env HOME="$home" TMPDIR="$tmp" XDG_CONFIG_HOME="$home/.config" \
+        XDG_CACHE_HOME="$home/.cache" XDG_CURRENT_DESKTOP= \
+        PATH="$stubs:$PATH" CURL_API="$t/release.json" \
+        CURL_TARBALL="$t/release.tar.gz" CURL_TRACE="$trace" \
+        CRONTAB_FILE="$cron" NOTIFY_OUT="$notify" DISPLAY=:0 \
+        XDG_RUNTIME_DIR="$t/run" "$install" >"$t/install2.out" 2>&1; then rc=0; else rc=$?; fi
+    [[ "$rc" -eq 0 ]] && [[ "$(cat "$cron")" == "$cron_before" ]] \
+        && [[ "$(readlink "$home/.local/share/lockd/age/current")" == "1.4.0" ]] \
+        && [[ "$(grep -cF "$top.tar.gz" "$trace")" -eq 1 ]] \
+        && [[ "$(find "$home/.local/share/lockd/age" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1 ]] \
+        && [[ "$(sha256sum "$home/.config/lockd/config" | awk '{print $1}')" == "$cfg_hash" ]] \
+        && [[ "$(sha256sum "$home/.config/lockd/identity.txt" | awk '{print $1}')" == "$id_hash" ]] \
+        && [[ "$(wc -l < "$notify")" -eq 2 ]] \
+        || { echo "FAIL: installer re-run not idempotent: $(cat "$t/install2.out") cron=$(cat "$cron")"; return 1; }
+
+    # uninstaller removes only our cron block; managed age + logs remain
+    if env HOME="$home" TMPDIR="$tmp" XDG_CONFIG_HOME="$home/.config" \
+        XDG_CACHE_HOME="$home/.cache" XDG_CURRENT_DESKTOP= \
+        PATH="$stubs:$PATH" CRONTAB_FILE="$cron" "$uninstall" >"$t/uninstall.out" 2>&1; then rc=0; else rc=$?; fi
+    [[ "$rc" -eq 0 ]] \
+        && grep -qF 'MAILTO=""' "$cron" \
+        && grep -qF '0 3 * * * /usr/local/bin/backup --quiet' "$cron" \
+        && grep -qF '# user comment stays' "$cron" \
+        && ! grep -q 'lockd update checks' "$cron" \
+        && ! grep -q -- '--check-age' "$cron" \
+        && [[ "$(readlink "$home/.local/share/lockd/age/current")" == "1.4.0" ]] \
+        && [[ -x "$home/.local/share/lockd/age/1.4.0/bin/age" ]] \
+        && [[ -f "$home/.local/state/lockd/update.log" ]] \
+        && [[ ! -e "$home/.local/bin/lockd" ]] \
+        || { echo "FAIL: uninstaller cleanup: $(cat "$t/uninstall.out") cron=$(cat "$cron")"; return 1; }
+
+    echo "install.sh selftest: PASS (managed age install, legacy notice, cron idempotence, summary/notification, uninstall preserves managed age + logs)"
+}
+
+if [[ "${1:-}" == "--selftest" ]]; then
+    do_selftest
+    exit $?
+fi
 
 deps_check
 install_bin
+install_managed_age
+install_legacy_check
 install_mime
 install_icon
 install_desktop
@@ -531,4 +826,5 @@ install_thunar
 install_fm_ctx
 install_dolphin
 install_keybind
+install_cron
 summary
