@@ -29,6 +29,17 @@ CONFIG_DIR="${HOME}/.config/lockd"
 CONFIG="${CONFIG_DIR}/config"
 IDENTITY="${CONFIG_DIR}/identity.txt"
 ONOFFS="${CONFIG_DIR}/oneoffs"     # the receipt book: one-off passphrases
+MANAGED_AGE_ROOT="${HOME}/.local/share/lockd/age"
+STATE_DIR="${HOME}/.local/state/lockd"
+UPDATE_LOG="${STATE_DIR}/update.log"
+UPDATE_ARCHIVE_DIR="${STATE_DIR}/archive"
+LOG_MAX_BYTES=1048576              # 1 MB before rotation
+LOG_ARCHIVE_KEEP=10                # newest gzipped archives kept
+AGE_RELEASE_API="https://api.github.com/repos/FiloSottile/age/releases/latest"
+UPDATE_LOCK_DIR="${STATE_DIR}/update.lock"
+UPDATE_LOCK_HELD=0
+UPDATE_TMP=""
+UPDATE_STAGE=""
 
 KEEP=0; FAST_RUN=0; FULL_RUN=0; DECRYPT=0; OPEN=0; SHRED_MODE=0; PASS_MODE=0; INSPECT=0
 FAST_PATH=0        # loaded from config
@@ -53,6 +64,587 @@ notify() {  # GUI runs have no stdout - speak through the desktop instead
         && notify-send "${to[@]+${to[@]}}" --hint=int:transient:1 "lockd" "$*" 2>/dev/null || true
 }
 need() { command -v "$1" >/dev/null || die "missing: $1"; }
+
+# ---------- update log ----------
+# every update-related action lands here with a timestamp; past 1 MB the
+# log rotates into a gzipped, timestamped archive and only the newest ten
+# archives are kept. Logging is best-effort: it must never break a crypto run.
+log_msg() {
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    log_rotate
+    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$UPDATE_LOG" 2>/dev/null || return 0
+}
+
+log_rotate() {
+    local size
+    size=$(stat -c %s "$UPDATE_LOG" 2>/dev/null || echo 0)
+    (( size > LOG_MAX_BYTES )) || return 0
+    mkdir -p "$UPDATE_ARCHIVE_DIR" 2>/dev/null || return 0
+    local stamp archive n=1
+    stamp=$(date '+%Y%m%dT%H%M%S%N')
+    archive="$UPDATE_ARCHIVE_DIR/update-$stamp.log.gz"
+    while [[ -e "$archive" ]]; do
+        n=$((n + 1)); archive="$UPDATE_ARCHIVE_DIR/update-$stamp-$n.log.gz"
+    done
+    if gzip -c "$UPDATE_LOG" > "$archive" 2>/dev/null; then
+        : > "$UPDATE_LOG"
+    else
+        rm -f -- "$archive"
+        return 0
+    fi
+    local -a archives=()
+    mapfile -t archives < <(ls -1 "$UPDATE_ARCHIVE_DIR"/update-*.log.gz 2>/dev/null | sort)
+    local excess=$(( ${#archives[@]} - LOG_ARCHIVE_KEEP ))
+    if (( excess > 0 )); then
+        local f
+        for f in "${archives[@]:0:excess}"; do rm -f -- "$f"; done
+    fi
+}
+
+# ---------- update lock ----------
+# mkdir is atomic on every platform lockd supports; a pid file lets a
+# killed run's stale lock be recovered. Checks and updates share the lock.
+acquire_update_lock() {
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+    local tries=0 holder=""
+    while (( tries < 2 )); do
+        if mkdir "$UPDATE_LOCK_DIR" 2>/dev/null; then
+            printf '%s\n' "$$" > "$UPDATE_LOCK_DIR/pid" 2>/dev/null || true
+            UPDATE_LOCK_HELD=1
+            return 0
+        fi
+        holder=$(cat "$UPDATE_LOCK_DIR/pid" 2>/dev/null || true)
+        if [[ "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; then
+            rm -rf -- "$UPDATE_LOCK_DIR" 2>/dev/null || true
+            tries=$((tries + 1))
+            continue
+        fi
+        return 1
+    done
+    return 1
+}
+
+release_update_lock() {
+    [[ "${UPDATE_LOCK_HELD:-0}" == 1 ]] || return 0
+    rm -rf -- "$UPDATE_LOCK_DIR" 2>/dev/null || true
+    UPDATE_LOCK_HELD=0
+    return 0
+}
+
+# ---------- effective age ----------
+# managed age lives under ~/.local/share/lockd/age/<version>/bin with a
+# `current` symlink picking the active version. The effective age is the
+# higher semver of managed age and system age on PATH; managed wins ties.
+# A broken managed copy (missing/non-executable binaries, failed --version,
+# missing age-keygen) falls back to system age and the reason is logged.
+EFF_AGE=""; EFF_AGE_KEYGEN=""; EFF_AGE_INSPECT=""
+EFF_AGE_VERSION=""; EFF_AGE_ORIGIN=""; EFF_AGE_ERROR=""; EFF_AGE_WHY=""
+AGE_MANAGED_VERSION=""; AGE_MANAGED_NOTE=""
+AGE_SYSTEM_VERSION=""; AGE_SYSTEM_NOTE=""
+
+age_version_of() {  # $1 = binary -> semver on stdout, rc 1 if it cannot report one
+    local out
+    out=$("$1" --version 2>/dev/null) || return 1
+    [[ "$out" =~ ([0-9]+(\.[0-9]+)+) ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+ver_cmp() {  # $1 vs $2: rc 0 equal, 1 = $1 newer, 2 = $2 newer
+    local -a a b
+    local n i x y
+    IFS=. read -r -a a <<<"$1"
+    IFS=. read -r -a b <<<"$2"
+    n=${#a[@]}; (( ${#b[@]} > n )) && n=${#b[@]}
+    for ((i = 0; i < n; i++)); do
+        x=${a[i]:-0}; y=${b[i]:-0}
+        (( 10#$x > 10#$y )) && return 1
+        (( 10#$x < 10#$y )) && return 2
+    done
+    return 0
+}
+
+age_resolve() {  # sets EFF_AGE*; rc 1 with EFF_AGE_ERROR when no usable age
+    [[ -n "$EFF_AGE" ]] && return 0
+    local mroot="$MANAGED_AGE_ROOT/current/bin"
+    local m_age="$mroot/age" m_kg="$mroot/age-keygen" m_insp="$mroot/age-inspect"
+    local mver="" mreason=""
+    if [[ -e "$MANAGED_AGE_ROOT/current" || -L "$MANAGED_AGE_ROOT/current" ]]; then
+        if [[ ! -f "$m_age" || ! -x "$m_age" ]]; then
+            mreason="managed age missing or not executable: $m_age"
+        elif ! mver=$(age_version_of "$m_age"); then
+            mreason="managed age version check failed: $m_age"
+        elif [[ ! -f "$m_kg" || ! -x "$m_kg" ]]; then
+            mver=""
+            mreason="managed age lacks executable age-keygen: $m_kg"
+        fi
+    else
+        mreason="managed age not installed"
+    fi
+
+    local s_age s_kg s_insp="" sver=""
+    s_age=$(command -v age 2>/dev/null || true)
+    s_kg=$(command -v age-keygen 2>/dev/null || true)
+    if [[ -n "$s_age" ]]; then
+        sver=$(age_version_of "$s_age" 2>/dev/null || true)
+    fi
+    if [[ -n "$mver" ]]; then
+        AGE_MANAGED_VERSION="$mver"; AGE_MANAGED_NOTE="$m_age"
+    else
+        AGE_MANAGED_VERSION=""; AGE_MANAGED_NOTE="$mreason"
+    fi
+    if [[ -n "$sver" ]]; then
+        AGE_SYSTEM_VERSION="$sver"; AGE_SYSTEM_NOTE="$s_age"
+    else
+        AGE_SYSTEM_VERSION=""
+        if [[ -n "$s_age" ]]; then
+            AGE_SYSTEM_NOTE="present but version check failed: $s_age"
+        else
+            AGE_SYSTEM_NOTE="not found on PATH"
+        fi
+    fi
+
+    if [[ -z "$mver" && -z "$sver" ]]; then
+        EFF_AGE_ERROR="no usable age found (${mreason}; system age: ${s_age:-not on PATH}${s_age:+ (version check failed)})"
+        return 1
+    fi
+
+    local use_system=0
+    if [[ -n "$mver" && -n "$sver" ]]; then
+        local rc=0
+        ver_cmp "$mver" "$sver" || rc=$?
+        if (( rc == 2 )); then
+            use_system=1
+            log_msg "system age $sver is newer than managed age $mver; using system age ($s_age)"
+        fi
+    elif [[ -n "$sver" ]]; then
+        use_system=1
+    fi
+
+    if (( use_system == 1 )); then
+        EFF_AGE="$s_age"
+        EFF_AGE_KEYGEN="$s_kg"
+        s_insp=$(command -v age-inspect 2>/dev/null || true)
+        EFF_AGE_INSPECT="$s_insp"
+        EFF_AGE_VERSION="$sver"
+        EFF_AGE_ORIGIN="system"
+        if [[ -n "$mreason" && "$mreason" != "managed age not installed" ]]; then
+            EFF_AGE_WHY="managed age is unusable: $mreason"
+            log_msg "managed age unusable ($mreason); using system age $sver ($s_age)"
+        elif [[ -n "$mreason" ]]; then
+            EFF_AGE_WHY="managed age is not installed"
+        else
+            EFF_AGE_WHY="system age $sver is newer than managed age $mver"
+        fi
+    else
+        EFF_AGE="$m_age"
+        EFF_AGE_KEYGEN="$m_kg"
+        [[ -f "$m_insp" && -x "$m_insp" ]] && EFF_AGE_INSPECT="$m_insp" || EFF_AGE_INSPECT=""
+        EFF_AGE_VERSION="$mver"
+        EFF_AGE_ORIGIN="managed"
+        EFF_AGE_WHY="managed age is active"
+    fi
+    log_msg "effective age: $EFF_AGE_ORIGIN $EFF_AGE_VERSION ($EFF_AGE)"
+    return 0
+}
+
+age_require() {  # $1 min version, $2 operation, $3 optional consequence
+    local min="$1" what="$2" extra="${3:-}" rc=0
+    age_resolve || die "$EFF_AGE_ERROR"
+    ver_cmp "$EFF_AGE_VERSION" "$min" || rc=$?
+    (( rc == 2 )) || return 0
+    die "$what needs age $min or newer, but the effective age is $EFF_AGE_ORIGIN $EFF_AGE_VERSION ($EFF_AGE_WHY).${extra:+ $extra} Run 'lockd --update-age' to install upstream age (or 'lockd --check-age' to see what's available)."
+}
+
+age_file_is_pq() {  # $1 = .age file -> rc 0 when it has a post-quantum recipient
+    head -c 16384 "$1" 2>/dev/null | grep -aqE 'mlkem768|age1pq1'
+}
+
+age_identity_is_pq() {  # $1 = plaintext identity file -> rc 0 if PQ secret key
+    grep -q 'AGE-SECRET-KEY-PQ-' "$1" 2>/dev/null
+}
+
+latest_release_lookup() {  # sets RELEASE_JSON / RELEASE_* / RELEASE_ERROR
+    RELEASE_JSON=""; RELEASE_TAG=""; RELEASE_VERSION=""; RELEASE_ERROR=""
+    RELEASE_TITLE=""; RELEASE_URL=""; RELEASE_BODY=""; RELEASE_EXCERPT=""
+    if ! command -v curl >/dev/null 2>&1; then
+        RELEASE_ERROR="curl is not installed"
+        return 1
+    fi
+    if ! RELEASE_JSON=$(curl -fsSL --connect-timeout 10 --max-time 30 \
+            -H 'Accept: application/vnd.github+json' -A 'lockd' \
+            "$AGE_RELEASE_API" 2>/dev/null) || [[ -z "$RELEASE_JSON" ]]; then
+        RELEASE_JSON=""
+        RELEASE_ERROR="upstream unreachable"
+        return 1
+    fi
+    if printf '%s' "$RELEASE_JSON" | grep -qE '"prerelease"[[:space:]]*:[[:space:]]*true'; then
+        RELEASE_ERROR="upstream returned a prerelease"
+        return 1
+    fi
+    local tag
+    tag=$(printf '%s' "$RELEASE_JSON" \
+        | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 \
+        | sed -E 's/.*"([^"]*)"$/\1/' || true)
+    if [[ "$tag" =~ ^v?([0-9]+(\.[0-9]+)+)$ ]]; then
+        RELEASE_TAG="$tag"
+        RELEASE_VERSION="${BASH_REMATCH[1]}"
+        local header top_name url raw_body body_text
+        header=$(printf '%s\n' "$RELEASE_JSON" | awk '/"assets"[[:space:]]*:/{exit} {print}')
+        top_name=$(printf '%s\n' "$header" \
+            | grep -oE '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 \
+            | sed -E 's/.*"([^"]*)"$/\1/' || true)
+        url=$(printf '%s\n' "$RELEASE_JSON" \
+            | grep -oE '"html_url"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 \
+            | sed -E 's/.*"([^"]*)"$/\1/' || true)
+        raw_body=$(printf '%s\n' "$RELEASE_JSON" | grep -m1 -E '"body"[[:space:]]*:' \
+            | sed -E 's/^[[:space:]]*"body"[[:space:]]*:[[:space:]]*"(.*)",?[[:space:]]*$/\1/' || true)
+        body_text="$raw_body"
+        body_text="${body_text//\\r/}"
+        body_text="${body_text//\\n/ }"
+        body_text="${body_text//\\t/ }"
+        body_text="${body_text//\\\"/\"}"
+        body_text="${body_text//\\/}"
+        body_text=$(printf '%s' "$body_text" | tr -s '[:space:]' ' ' | sed -E 's/^ //; s/ $//')
+        RELEASE_TITLE="${top_name:-$RELEASE_TAG}"
+        RELEASE_URL="$url"
+        RELEASE_BODY="$body_text"
+        if (( ${#body_text} > 200 )); then
+            RELEASE_EXCERPT="${body_text:0:200}..."
+        else
+            RELEASE_EXCERPT="$body_text"
+        fi
+        [[ -n "$RELEASE_EXCERPT" ]] || RELEASE_EXCERPT="(no release notes provided)"
+        return 0
+    fi
+    RELEASE_ERROR="could not read the latest upstream version"
+    return 1
+}
+
+asset_for_platform() {  # $1 = release version -> sets ASSET_NAME or ASSET_ERROR
+    ASSET_NAME=""; ASSET_ERROR=""
+    local sys arch karch raw_sys raw_arch
+    raw_sys=$(uname -s 2>/dev/null || echo unknown)
+    raw_arch=$(uname -m 2>/dev/null || echo unknown)
+    sys=$(printf '%s' "$raw_sys" | tr '[:upper:]' '[:lower:]')
+    case "$sys" in
+        linux|darwin|freebsd) ;;
+        *) ASSET_ERROR="unsupported platform: $raw_sys / $raw_arch"; return 1 ;;
+    esac
+    arch="$raw_arch"
+    case "$arch" in
+        x86_64|amd64) karch=amd64 ;;
+        aarch64|arm64) karch=arm64 ;;
+        armv7l|armv6l|armv8l|arm) karch=arm ;;
+        *) ASSET_ERROR="unsupported platform: $raw_sys / $raw_arch"; return 1 ;;
+    esac
+    ASSET_NAME="age-v$1-$sys-$karch.tar.gz"
+    return 0
+}
+
+release_asset_block() {  # $1 = release JSON, $2 = asset name -> sets ASSET_BLOCK
+    ASSET_BLOCK=$(printf '%s\n' "$1" | awk -v name="$2" '
+        {
+            line=$0
+            o=gsub(/\{/, "", line); c=gsub(/\}/, "", line)
+            if (!found && index($0, "\"name\"") && index($0, "\"" name "\"")) {
+                found=1; asset_depth=depth
+            }
+            if (found) print
+            depth += o - c
+            if (found && depth < asset_depth) exit
+        }')
+}
+
+release_asset_json_field() {  # $1 = block, $2 = field -> value on stdout
+    printf '%s\n' "$1" \
+        | grep -oE "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 \
+        | sed -E 's/.*"([^"]*)"$/\1/' || true
+}
+
+prune_managed_versions() {  # $1 = active version; keep active + newest two others
+    local active="$1" d n i j key rc kept=0
+    local -a vers=()
+    for d in "$MANAGED_AGE_ROOT"/*; do
+        [[ -d "$d" && ! -L "$d" ]] || continue
+        n=$(basename "$d")
+        [[ "$n" =~ ^[0-9]+(\.[0-9]+)+$ ]] || continue
+        vers+=("$n")
+    done
+    (( ${#vers[@]} > 0 )) || return 0
+    for ((i = 1; i < ${#vers[@]}; i++)); do
+        key="${vers[i]}"
+        j=$((i - 1))
+        while (( j >= 0 )); do
+            rc=0
+            ver_cmp "${vers[j]}" "$key" || rc=$?
+            (( rc == 2 )) || break
+            vers[j + 1]="${vers[j]}"
+            j=$((j - 1))
+        done
+        vers[j + 1]="$key"
+    done
+    for n in "${vers[@]}"; do
+        [[ "$n" == "$active" ]] && continue
+        if (( kept < 2 )); then
+            kept=$((kept + 1))
+            continue
+        fi
+        log_msg "update-age: pruning old managed age $n"
+        rm -rf -- "$MANAGED_AGE_ROOT/$n" 2>/dev/null || true
+    done
+}
+
+do_check_age() {  # --check-age: synchronous upstream check; no update offer yet
+    log_msg "update check started"
+    if ! acquire_update_lock; then
+        log_msg "update check skipped: another update check or update is running"
+        say "check failed: another update check or update is already running"
+        return 1
+    fi
+    trap 'release_update_lock' EXIT
+    if ! age_resolve; then
+        log_msg "update check failed: $EFF_AGE_ERROR"
+        say "check failed: $EFF_AGE_ERROR"
+        notify "I couldn't check age updates — are you online?"
+        return 1
+    fi
+    if ! latest_release_lookup; then
+        log_msg "update check failed: $RELEASE_ERROR"
+        say "check failed: $RELEASE_ERROR"
+        notify "I couldn't check age updates — are you online?"
+        return 1
+    fi
+    local latest="$RELEASE_VERSION"
+
+    if [[ -n "$AGE_MANAGED_VERSION" ]]; then
+        say "managed age:     $AGE_MANAGED_VERSION ($AGE_MANAGED_NOTE)"
+    else
+        say "managed age:     not usable ($AGE_MANAGED_NOTE)"
+    fi
+    if [[ -n "$AGE_SYSTEM_VERSION" ]]; then
+        say "system age:      $AGE_SYSTEM_VERSION ($AGE_SYSTEM_NOTE)"
+    else
+        say "system age:      not usable ($AGE_SYSTEM_NOTE)"
+    fi
+    say "effective age:   $EFF_AGE_ORIGIN $EFF_AGE_VERSION ($EFF_AGE)"
+    say "latest upstream: $latest"
+
+    local rc=0
+    ver_cmp "$EFF_AGE_VERSION" "$latest" || rc=$?
+    if (( rc == 2 )); then
+        log_msg "update check: update available (effective $EFF_AGE_VERSION, latest upstream $latest)"
+        say "update available: effective $EFF_AGE_VERSION -> upstream $latest"
+        local snoozed=""
+        if [[ -f "$STATE_DIR/snooze" ]]; then
+            snoozed=$(tr -d '[:space:]' < "$STATE_DIR/snooze" 2>/dev/null || true)
+        fi
+        if [[ "${LOCKD_SCHEDULED:-0}" == 1 && "$snoozed" == "$latest" ]]; then
+            log_msg "update check: update $latest is snoozed; not offering"
+            say "update available: effective $EFF_AGE_VERSION -> upstream $latest (snoozed)"
+            return 10
+        fi
+        dlg_backend
+        if [[ "$DLG" == "tty" ]]; then
+            say "run: lockd --update-age"
+            return 10
+        fi
+        local offer_text
+        offer_text="Update available for age.
+
+Effective age: $EFF_AGE_ORIGIN $EFF_AGE_VERSION
+Latest upstream: $latest
+Release: $RELEASE_TITLE
+Why it matters: $RELEASE_EXCERPT
+
+Update now installs the verified upstream release.
+Details opens the release page.
+Not now snoozes this release version."
+        log_msg "update offer shown (effective $EFF_AGE_VERSION -> upstream $latest)"
+        local choice=""
+        choice=$(dlg_offer "$offer_text" 2>/dev/null || true)
+        choice="${choice//$'\r'/}"
+        case "$choice" in
+            update)
+                log_msg "update offer: Update now ($latest)"
+                release_update_lock
+                if do_update_age; then return 0; else return 1; fi ;;
+            snooze)
+                mkdir -p "$STATE_DIR"
+                printf '%s\n' "$latest" > "$STATE_DIR/snooze"
+                log_msg "update offer: Not now (snoozed $latest)"
+                say "update offer: Not now — snoozed $latest"
+                return 10 ;;
+            details)
+                log_msg "update offer: Details ($latest)"
+                if command -v xdg-open >/dev/null 2>&1; then
+                    xdg-open "$RELEASE_URL" >/dev/null 2>&1 || true
+                else
+                    say "release page: $RELEASE_URL"
+                fi
+                return 10 ;;
+            *)
+                log_msg "update offer dismissed"
+                return 10 ;;
+        esac
+    fi
+    log_msg "update check: up to date (effective $EFF_AGE_VERSION, latest upstream $latest)"
+    say "age is up to date (effective $EFF_AGE_VERSION, latest upstream $latest)."
+    return 0
+}
+
+update_fail() {  # $* = reason
+    log_msg "update-age failed: $*"
+    say "update failed: $*"
+}
+
+do_update_age() {  # --update-age: fetch, verify, sanity-check, activate
+    log_msg "update-age started"
+    if ! acquire_update_lock; then
+        log_msg "update-age failed: another update check or update is running"
+        say "update failed: another update check or update is already running"
+        return 1
+    fi
+    UPDATE_TMP=""; UPDATE_STAGE=""
+    trap 'release_update_lock; if [[ -n "${UPDATE_TMP:-}" ]]; then rm -rf -- "$UPDATE_TMP"; fi; if [[ -n "${UPDATE_STAGE:-}" ]]; then rm -rf -- "$UPDATE_STAGE"; fi' EXIT
+
+    age_resolve || log_msg "update-age: no usable existing age ($EFF_AGE_ERROR); installing managed age"
+
+    if ! latest_release_lookup; then
+        update_fail "$RELEASE_ERROR"
+        return 1
+    fi
+    local latest="$RELEASE_VERSION"
+    if [[ -n "$AGE_MANAGED_VERSION" ]]; then
+        local mrc=0
+        ver_cmp "$AGE_MANAGED_VERSION" "$latest" || mrc=$?
+        if (( mrc == 0 || mrc == 1 )); then
+            log_msg "update-age: managed age $AGE_MANAGED_VERSION is already at or newer than upstream $latest; nothing to do"
+            say "managed age is already up to date ($AGE_MANAGED_VERSION; latest upstream $latest)."
+            return 0
+        fi
+    fi
+    if ! asset_for_platform "$latest"; then
+        update_fail "$ASSET_ERROR"
+        return 1
+    fi
+    local asset="$ASSET_NAME" asset_block url digest_raw expected actual tarball stage
+    release_asset_block "$RELEASE_JSON" "$asset"
+    asset_block="$ASSET_BLOCK"
+    if [[ -z "$asset_block" ]]; then
+        update_fail "no upstream age asset $asset for this platform in release $latest"
+        return 1
+    fi
+    url=$(release_asset_json_field "$asset_block" browser_download_url)
+    digest_raw=$(release_asset_json_field "$asset_block" digest)
+    if [[ -z "$url" ]]; then
+        update_fail "release asset $asset has no download URL"
+        return 1
+    fi
+    if [[ "$digest_raw" == sha256:* ]]; then
+        expected="${digest_raw#sha256:}"
+    else
+        expected="$digest_raw"
+    fi
+    expected=$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+        update_fail "missing or unsupported SHA-256 digest for $asset"
+        return 1
+    fi
+
+    mkdir -p "$STATE_DIR" "$MANAGED_AGE_ROOT" 2>/dev/null \
+        || { update_fail "cannot create managed age directory $MANAGED_AGE_ROOT"; return 1; }
+    UPDATE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/lockd-update.XXXXXX")
+    tarball="$UPDATE_TMP/$asset"
+    log_msg "update-age: downloading $url"
+    if ! curl -fsSL --connect-timeout 10 --max-time 120 -o "$tarball" "$url" 2>/dev/null \
+        || [[ ! -s "$tarball" ]]; then
+        update_fail "download failed: $url"
+        return 1
+    fi
+    actual=$(sha256sum "$tarball" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+    if [[ "$actual" != "$expected" ]]; then
+        update_fail "checksum mismatch for $asset (expected $expected, got ${actual:-none})"
+        return 1
+    fi
+    log_msg "update-age: checksum verified sha256 $actual"
+
+    stage="$UPDATE_TMP/extract"
+    mkdir -p "$stage"
+    if ! tar -xzf "$tarball" -C "$stage" 2>/dev/null; then
+        update_fail "could not extract $asset"
+        return 1
+    fi
+    local src_age src_kg src_insp src_lic missing=""
+    src_age=$(find "$stage" -maxdepth 3 -type f -name age 2>/dev/null | head -1 || true)
+    src_kg=$(find "$stage" -maxdepth 3 -type f -name age-keygen 2>/dev/null | head -1 || true)
+    src_insp=$(find "$stage" -maxdepth 3 -type f -name age-inspect 2>/dev/null | head -1 || true)
+    src_lic=$(find "$stage" -maxdepth 3 -type f -name LICENSE 2>/dev/null | head -1 || true)
+    [[ -n "$src_age" ]] || missing="age"
+    [[ -n "$src_kg" ]] || missing="${missing:+$missing, }age-keygen"
+    [[ -n "$src_insp" ]] || missing="${missing:+$missing, }age-inspect"
+    [[ -n "$src_lic" ]] || missing="${missing:+$missing, }LICENSE"
+    if [[ -n "$missing" ]]; then
+        update_fail "downloaded archive missing $missing"
+        return 1
+    fi
+    UPDATE_STAGE=$(mktemp -d "$MANAGED_AGE_ROOT/.stage-$latest.XXXXXX")
+    mkdir -p "$UPDATE_STAGE/bin"
+    cp -- "$src_age" "$UPDATE_STAGE/bin/age"
+    cp -- "$src_kg" "$UPDATE_STAGE/bin/age-keygen"
+    cp -- "$src_insp" "$UPDATE_STAGE/bin/age-inspect"
+    cp -- "$src_lic" "$UPDATE_STAGE/LICENSE"
+    chmod 755 "$UPDATE_STAGE/bin/age" "$UPDATE_STAGE/bin/age-keygen" "$UPDATE_STAGE/bin/age-inspect"
+    chmod 644 "$UPDATE_STAGE/LICENSE"
+    log_msg "update-age: extracted $asset into staging"
+
+    local got=""
+    got=$(age_version_of "$UPDATE_STAGE/bin/age") \
+        || { update_fail "sanity check: new age failed --version"; return 1; }
+    local vrc=0
+    ver_cmp "$got" "$latest" || vrc=$?
+    if (( vrc != 0 )); then
+        update_fail "sanity check: downloaded age reports version $got, expected $latest"
+        return 1
+    fi
+    local rt="$UPDATE_TMP/roundtrip" rt_pub=""
+    mkdir -p "$rt"
+    if ! "$UPDATE_STAGE/bin/age-keygen" -o "$rt/key.txt" >/dev/null 2>&1 \
+        || ! rt_pub=$("$UPDATE_STAGE/bin/age-keygen" -y "$rt/key.txt" 2>/dev/null) \
+        || [[ -z "$rt_pub" ]] \
+        || ! printf 'lockd update sanity %s\n' "$latest" > "$rt/plain" \
+        || ! "$UPDATE_STAGE/bin/age" -r "$rt_pub" -o "$rt/plain.age" "$rt/plain" 2>/dev/null \
+        || ! "$UPDATE_STAGE/bin/age" -d -i "$rt/key.txt" -o "$rt/plain.out" "$rt/plain.age" 2>/dev/null \
+        || ! cmp -s "$rt/plain" "$rt/plain.out"; then
+        update_fail "sanity check: roundtrip with fresh test key failed"
+        return 1
+    fi
+    log_msg "update-age: sanity check passed (version $got + encrypt/decrypt roundtrip)"
+
+    local target="$MANAGED_AGE_ROOT/$latest"
+    if [[ -e "$target" ]]; then rm -rf -- "$target"; fi
+    if ! mv -- "$UPDATE_STAGE" "$target"; then
+        update_fail "could not install $target"
+        return 1
+    fi
+    UPDATE_STAGE=""
+    local tmp_link="$MANAGED_AGE_ROOT/.current.$$"
+    rm -f -- "$tmp_link"
+    if ! ln -s "$latest" "$tmp_link"; then
+        update_fail "could not prepare current symlink"
+        return 1
+    fi
+    if ! mv -Tf -- "$tmp_link" "$MANAGED_AGE_ROOT/current" 2>/dev/null; then
+        rm -f -- "$tmp_link"
+        if ! ln -sfn "$latest" "$MANAGED_AGE_ROOT/current"; then
+            update_fail "could not switch current symlink"
+            return 1
+        fi
+    fi
+    log_msg "update-age: activated managed age $latest ($target)"
+    prune_managed_versions "$latest"
+    say "updated managed age to $latest ($target)"
+    return 0
+}
 
 # ---------- dialog backend layer ----------
 # resolved once per run. tty mode reads the terminal (stdin), so the
@@ -253,6 +845,34 @@ dlg_list() {  # $1 title; rest = tag label pairs -> chosen tag on stdout
     esac
 }
 
+dlg_offer() {  # $1 = offer text -> update|snooze|details on stdout
+    dlg_backend
+    local body="$1" title="lockd — age update available"
+    local -a opts=(update "Update now" snooze "Not now" details "Details")
+    case "$DLG" in
+        yad)
+            yad --title="$title" --borders=12 --text="$body" \
+                --list --hide-column=1 --column="id" --column="option" \
+                --print-column=1 --width=560 --height=360 \
+                "${opts[@]}" 2>/dev/null | cut -d'|' -f1 || true ;;
+        zenity)
+            zenity --list --title="$title" --text="$body" \
+                --hide-column=1 --column="id" --column="option" --print-column=1 \
+                --width=560 --height=360 "${opts[@]}" 2>/dev/null || true ;;
+        kdialog)
+            kdialog --title "$title" --menu "$body" "${opts[@]}" 2>/dev/null || true ;;
+        tty)
+            printf '%s\n' "$body" >&2
+            printf '  1) Update now\n  2) Not now\n  3) Details\n' >&2
+            local a; read -r -p "#? " a || return 0
+            case "$a" in
+                1) printf 'update\n' ;;
+                2) printf 'snooze\n' ;;
+                3) printf 'details\n' ;;
+            esac ;;
+    esac
+}
+
 identity_path() {
     # config override -> stock lockd path. Also scanned for adoption:
     # ~/.config/age/keys.txt, ~/.config/sops/age/keys.txt, ~/.config/rage/identities
@@ -295,7 +915,7 @@ unlock_identity() {
     chmod 600 "$tmpid" 2>/dev/null || true
     local f upw cpw chk
     local cmd
-    cmd=$(printf 'age -d -o %q %q' "$tmpid" "$(identity_path)")
+    cmd=$(printf '%q -d -o %q %q' "$EFF_AGE" "$tmpid" "$(identity_path)")
     for attempt in 1 2 3; do
         out=$(dlg_creds) || { rm -rf "$wdir"; exit 1; }  # dlg_creds already had the last word
         mapfile -t f <<<"$out"
@@ -372,6 +992,7 @@ ensure_key() {
             fi
         fi
     done
+    age_require 1.4 "generating a new key" "Creating one now would silently make a legacy key instead of a post-quantum key."
     dlg_q "No default AGE key found.\n(gpg keys are a different system - they do not apply here.)\n\nCreate one now? It becomes your lockd default.\nLives at: ${IDENTITY}" \
         || die "no key, no lock"
     local out
@@ -385,13 +1006,13 @@ ensure_key() {
     local id; id=$(identity_path)
     local wdir; wdir=$(mktemp -d "${TMPDIR:-/tmp}/lockd-birth.XXXXXX")
     local plain; plain="$wdir/plain"       # non-existent: age writes fresh
-    age-keygen -o "$plain" >/dev/null 2>&1 || { rm -rf "$wdir"; die "keygen failed"; }
+    "$EFF_AGE_KEYGEN" -o "$plain" >/dev/null 2>&1 || { rm -rf "$wdir"; die "keygen failed"; }
     # BUG FIX 2026-09-03: the first version ran 'age -p -o ID' with NO input
     # file, so age encrypted STDIN - the passphrase lines themselves - and
     # called it an identity. Key birth must be: keygen to a plain file,
     # then encrypt THAT FILE (input as argument, passphrase via the pty).
     local cmd
-    cmd=$(printf 'age -p -o %q %q' "$id" "$plain")
+    cmd=$(printf '%q -p -o %q %q' "$EFF_AGE" "$id" "$plain")
     printf '%s\n%s\n' "$npw" "$npw" | script -qfec "$cmd" /dev/null >/dev/null 2>&1 \
         || { rm -rf "$wdir"; unset npw cpw; die "key encryption failed"; }
     unset cpw     # confirm's work is done
@@ -400,7 +1021,7 @@ ensure_key() {
     chmod 600 "$id"; chmod 700 "$CONFIG_DIR" 2>/dev/null || true
     # birth certificate: the locked file must actually CONTAIN a key
     local check; check="$wdir/check"
-    cmd=$(printf 'age -d -o %q %q' "$check" "$id")
+    cmd=$(printf '%q -d -o %q %q' "$EFF_AGE" "$check" "$id")
     printf '%s\n%s\n' "$npw" "$npw" | script -qfec "$cmd" /dev/null >/dev/null 2>&1 \
         && grep -q "AGE-SECRET-KEY-" "$check" \
         || { rm -rf "$wdir"; shred -uzn1 "$id" 2>/dev/null; unset npw; die "created key failed verification - nothing saved, run lockd again"; }
@@ -444,6 +1065,10 @@ lockd — lazy, kind encryption (age underneath)
   lockd --inspect paths...  peek: what could open this file? no decrypt
   lockd -f|--fast           this run: no send/extra offers
   lockd --full              this run: offers even if fast-path is saved
+  lockd --check-age        check upstream age for a newer release.
+                           exit 0 = up to date, 10 = update available, 1 = failed
+  lockd --update-age       fetch, verify and install the latest upstream age
+                           at user level (never uses sudo)
   lockd --selftest          crypto roundtrip + backend/clipboard checks, headless
 
 Wipe rule: originals are shredded BY DEFAULT, but only after the
@@ -485,6 +1110,76 @@ exec $exec_line "\$@"
 EOF
 }
 
+_selftest_age_fixture() {  # $1 dir, $2 version, $3 real age, $4 real age-keygen
+    local dir="$1" ver="$2" age="$3" kg="$4"
+    mkdir -p "$dir"
+    cat > "$dir/age" <<EOF
+#!/bin/sh
+[ -n "\${AGE_TRACE:-}" ] && printf '%s %s\\n' "\$0" "\$*" >> "\$AGE_TRACE"
+if [ "\$1" = "--version" ]; then printf '%s\\n' "$ver"; exit 0; fi
+exec "$age" "\$@"
+EOF
+    cat > "$dir/age-keygen" <<EOF
+#!/bin/sh
+[ -n "\${AGE_TRACE:-}" ] && printf '%s %s\\n' "\$0" "\$*" >> "\$AGE_TRACE"
+if [ "\$1" = "--version" ]; then printf '%s\\n' "$ver"; exit 0; fi
+exec "$kg" "\$@"
+EOF
+    chmod +x "$dir/age" "$dir/age-keygen"
+}
+
+_selftest_managed_age() {  # $1 home, $2 version, $3 real age, $4 real age-keygen
+    local root="$1/.local/share/lockd/age"
+    _selftest_age_fixture "$root/$2/bin" "$2" "$3" "$4"
+    ln -sfn "$2" "$root/current"
+}
+
+_selftest_update_tarball() {  # $1 tar path, $2 bin dir, $3 top-level dir name
+    local tar="$1" bindir="$2" top="$3"
+    local tmp; tmp=$(mktemp -d "$(dirname "$tar")/pkg.XXXXXX")
+    mkdir -p "$tmp/$top"
+    local f
+    for f in age age-keygen age-inspect; do
+        [[ -f "$bindir/$f" ]] && cp "$bindir/$f" "$tmp/$top/$f"
+    done
+    printf 'fixture upstream license\n' > "$tmp/$top/LICENSE"
+    tar -C "$tmp" -czf "$tar" "$top"
+    rm -rf "$tmp"
+}
+
+_selftest_release_json() {  # $1 out, $2 sha256 hex or "", $3 asset, [$4 tag] [$5 title] [$6 body]
+    local out="$1" digest="${2:-}" asset="$3" tag="${4:-v1.4.0}"
+    local title="${5:-$tag fixture release}"
+    local body="${6:-post-quantum by default.\\nLegacy keys warn.}"
+    local dline=""
+    [[ -n "$digest" ]] && dline="      \"digest\": \"sha256:$digest\","
+    cat > "$out" <<EOF
+{
+  "tag_name": "$tag",
+  "name": "$title",
+  "html_url": "https://github.com/FiloSottile/age/releases/tag/$tag",
+  "prerelease": false,
+  "body": "$body",
+  "assets": [
+    {
+      "name": "age-$tag-linux-arm64.tar.gz",
+      "digest": "sha256:$(printf '0%.0s' {1..64})",
+      "browser_download_url": "https://example.invalid/arm64"
+    },
+    {
+      "name": "$asset",
+      "uploader": {
+        "login": "FiloSottile",
+        "id": 1
+      },
+$dline
+      "browser_download_url": "https://example.invalid/$asset"
+    }
+  ]
+}
+EOF
+}
+
 do_selftest() {
     local t; t=$(mktemp -d "${TMPDIR:-/tmp}/lockd-selftest.XXXXXX")
     # set +e: the trap runs under errexit, and shred errors on any
@@ -492,27 +1187,34 @@ do_selftest() {
     # never runs, and the failure code REPLACES the test result (this
     # shipped once: PASS on screen, rc=1 to callers, dir leaked)
     trap "set +e; find '$t' -type f -exec shred -uzn1 {} + 2>/dev/null; rm -rf '$t'" EXIT
+    # isolated HOME + TMPDIR and real binaries captured before fixtures
+    export HOME="$t/home" TMPDIR="$t/tmp"
+    mkdir -p "$HOME" "$TMPDIR"
+    local real_age real_keygen
+    real_age=$(command -v age) || { echo "FAIL: age not installed"; return 1; }
+    real_keygen=$(command -v age-keygen) || { echo "FAIL: age-keygen not installed"; return 1; }
+    _selftest_age_fixture "$t/age140" 1.4.0 "$real_age" "$real_keygen"
     printf 'lockd selftest payload %s\n' "$(date)" > "$t/plain.txt"
     # identity for the test (unencrypted temp; no passphrase machinery)
-    AGE_IDENTITY="$t/testkey.txt" age-keygen -o "$t/testkey.txt" >/dev/null 2>&1
-    local pub; pub=$(AGE_IDENTITY="$t/testkey.txt" age-keygen -y "$t/testkey.txt")
+    AGE_IDENTITY="$t/testkey.txt" "$real_keygen" -o "$t/testkey.txt" >/dev/null 2>&1
+    local pub; pub=$(AGE_IDENTITY="$t/testkey.txt" "$real_keygen" -y "$t/testkey.txt")
     # encrypt -> verify -> shred -> decrypt -> compare
-    age -r "$pub" -o "$t/plain.txt.age" "$t/plain.txt"
+    "$real_age" -r "$pub" -o "$t/plain.txt.age" "$t/plain.txt"
     [[ -f "$t/plain.txt.age" ]] || { echo "FAIL: no ciphertext"; return 1; }
-    age -d -i "$t/testkey.txt" -o "$t/verify.txt" "$t/plain.txt.age"
+    "$real_age" -d -i "$t/testkey.txt" -o "$t/verify.txt" "$t/plain.txt.age"
     cmp -s "$t/plain.txt" "$t/verify.txt" || { echo "FAIL: roundtrip mismatch"; return 1; }
     shred -uzn1 "$t/plain.txt"
     [[ ! -e "$t/plain.txt" ]] || { echo "FAIL: shred left the original"; return 1; }
-    age -d -i "$t/testkey.txt" -o "$t/roundtrip.txt" "$t/plain.txt.age"
+    "$real_age" -d -i "$t/testkey.txt" -o "$t/roundtrip.txt" "$t/plain.txt.age"
     grep -q "lockd selftest payload" "$t/roundtrip.txt" || { echo "FAIL: content"; return 1; }
     # directory roundtrip: tar|age -> unpack + tree-diff (the verify path
     # directories actually take)
     mkdir -p "$t/dir/sub"
     printf 'dir payload\n' > "$t/dir/top.txt"
     printf 'nested payload\n' > "$t/dir/sub/deep.txt"
-    tar -C "$t" -czf - dir | age -r "$pub" -o "$t/dir.age"
+    tar -C "$t" -czf - dir | "$real_age" -r "$pub" -o "$t/dir.age"
     [[ -s "$t/dir.age" ]] || { echo "FAIL: no directory ciphertext"; return 1; }
-    age -d -i "$t/testkey.txt" -o "$t/dirverify.tar.gz" "$t/dir.age"
+    "$real_age" -d -i "$t/testkey.txt" -o "$t/dirverify.tar.gz" "$t/dir.age"
     mkdir -p "$t/x"
     tar -xzf "$t/dirverify.tar.gz" -C "$t/x"
     diff -r -q --no-dereference "$t/dir" "$t/x/dir" >/dev/null \
@@ -574,8 +1276,11 @@ STUB
     # trap-cleaned temp identity must leave TMPDIR empty, and the payload
     # must come back byte-perfect. (running "$0" as its own process: its
     # traps fire in ITS lifetime, exactly like a real user run)
-    mkdir -p "$t/iso" "$t/isotmp"
-    ( export HOME="$t/iso" TMPDIR="$t/isotmp" LOCKD_DIALOG=tty
+    mkdir -p "$t/iso" "$t/isotmp" "$t/netstub"
+    printf '#!/bin/sh\nprintf "curl called\\n" >> "%s"\nexit 9\n' "$t/netstub/calls" \
+        > "$t/netstub/curl"
+    chmod +x "$t/netstub/curl"
+    ( export HOME="$t/iso" TMPDIR="$t/isotmp" LOCKD_DIALOG=tty PATH="$t/netstub:$t/age140:$PATH"
       printf 'residue payload\n' > "$t/iso/doc.txt"
       printf 'y\nselfpw\nselfpw\ny\nselfpw\nselfpw\ny\n' | "$0" "$t/iso/doc.txt" >/dev/null 2>&1
       printf 'selfpw\nselfpw\nn\n' | "$0" -d "$t/iso/doc.txt.age" >/dev/null 2>&1
@@ -587,6 +1292,8 @@ STUB
     local res; res=$(ls -A "$t/isotmp" 2>/dev/null | wc -l)
     [[ "$res" -eq 0 ]] \
         || { echo "FAIL: residue left behind: $(ls -A "$t/isotmp" | tr '\n' ' ')"; return 1; }
+    [[ ! -e "$t/netstub/calls" ]] \
+        || { echo "FAIL: normal encrypt/decrypt run called curl"; return 1; }
 
     # --- the Desktop backup + the restore story: backup -> destroy ->
     # restore -> decrypt, THEN restore with hostile metadata (1999 mtime,
@@ -594,7 +1301,7 @@ STUB
     # permissions play no part in decryption. Machine-checked forever so
     # the "cp it back into a fresh install" promise can never silently rot.
     mkdir -p "$t/home/.config/lockd" "$t/home/Desktop"
-    local wrapcmd; wrapcmd=$(printf 'age -p -o %q %q' \
+    local wrapcmd; wrapcmd=$(printf '%q -p -o %q %q' "$real_age" \
         "$t/home/.config/lockd/identity.txt" "$t/testkey.txt")
     printf 'selftestpw\nselftestpw\n' | script -qfec "$wrapcmd" /dev/null >/dev/null 2>&1 \
         || { echo "FAIL: could not build wrapped identity for backup test"; return 1; }
@@ -606,7 +1313,7 @@ STUB
     rm -f "$t/home/.config/lockd/identity.txt"
     mkdir -p "$t/restore"
     tar -xzf "$bk" -C "$t/restore" || { echo "FAIL: backup tarball unreadable"; return 1; }
-    local rt1cmd; rt1cmd=$(printf 'age -d -i %q -o %q %q' "$t/restore/identity.txt" "$t/rt1.txt" "$t/plain.txt.age")
+    local rt1cmd; rt1cmd=$(printf '%q -d -i %q -o %q %q' "$real_age" "$t/restore/identity.txt" "$t/rt1.txt" "$t/plain.txt.age")
     printf 'selftestpw\n' | script -qfec "$rt1cmd" /dev/null >/dev/null 2>&1
     cmp -s "$t/roundtrip.txt" "$t/rt1.txt" \
         || { echo "FAIL: restored key did not decrypt the payload"; return 1; }
@@ -614,7 +1321,7 @@ STUB
     touch -d "1999-01-01 00:00:00" "$t/restore/identity.txt"
     chmod 777 "$t/restore/identity.txt"
     cp -f "$t/restore/identity.txt" "$t/home/.config/lockd/identity.txt"
-    local rt2cmd; rt2cmd=$(printf 'age -d -i %q -o %q %q' "$t/home/.config/lockd/identity.txt" "$t/rt2.txt" "$t/plain.txt.age")
+    local rt2cmd; rt2cmd=$(printf '%q -d -i %q -o %q %q' "$real_age" "$t/home/.config/lockd/identity.txt" "$t/rt2.txt" "$t/plain.txt.age")
     printf 'selftestpw\n' | script -qfec "$rt2cmd" /dev/null >/dev/null 2>&1
     cmp -s "$t/roundtrip.txt" "$t/rt2.txt" \
         || { echo "FAIL: hostile-metadata copy-back did not decrypt"; return 1; }
@@ -634,7 +1341,588 @@ STUB
         || { echo "FAIL: one-off roundtrip content"; return 1; }
     env HOME="$t" "$0" --inspect "$t/oo.txt.age" </dev/null 2>/dev/null | grep -q "ONE-OFF passphrase" \
         || { echo "FAIL: inspect (one-off detection)"; return 1; }
-    echo "selftest: PASS (file + directory roundtrips, wipe semantics, backend walk, clipboard chain, ctx scripts, real-flow decrypt + zero residue, backup-restore incl. hostile metadata, one-offs + receipt book + inspect)"
+
+    # --- effective age resolution: higher semver wins, managed wins ties,
+    # broken managed falls back to system age with the reason logged, and
+    # real runs invoke the effective age binaries (not whatever is on PATH)
+    local r="$t/res" r_out
+    mkdir -p "$r"
+    _selftest_age_fixture "$r/sys121" 1.2.1 "$real_age" "$real_keygen"
+    _selftest_age_fixture "$r/sys140" 1.4.0 "$real_age" "$real_keygen"
+
+    r_out=$(HOME="$r/h-sys" PATH="$r/sys121:$PATH" "$0" --print-age) \
+        || { echo "FAIL: system-only age resolution"; return 1; }
+    [[ "$r_out" == "system 1.2.1 "* ]] \
+        || { echo "FAIL: system-only resolved as: $r_out"; return 1; }
+
+    _selftest_managed_age "$r/h-m141" 1.4.0 "$real_age" "$real_keygen"
+    r_out=$(HOME="$r/h-m141" PATH="$r/sys121:$PATH" "$0" --print-age) \
+        || { echo "FAIL: managed-higher resolution"; return 1; }
+    [[ "$r_out" == "managed 1.4.0 "* ]] \
+        || { echo "FAIL: managed 1.4.0 vs system 1.2.1 resolved as: $r_out"; return 1; }
+
+    _selftest_managed_age "$r/h-tie" 1.4.0 "$real_age" "$real_keygen"
+    r_out=$(HOME="$r/h-tie" PATH="$r/sys140:$PATH" "$0" --print-age) \
+        || { echo "FAIL: tie resolution"; return 1; }
+    [[ "$r_out" == "managed 1.4.0 "* ]] \
+        || { echo "FAIL: managed tie did not win: $r_out"; return 1; }
+
+    _selftest_managed_age "$r/h-m121" 1.2.1 "$real_age" "$real_keygen"
+    r_out=$(HOME="$r/h-m121" PATH="$r/sys140:$PATH" "$0" --print-age) \
+        || { echo "FAIL: system-newer resolution"; return 1; }
+    [[ "$r_out" == "system 1.4.0 "* ]] \
+        || { echo "FAIL: newer system did not win: $r_out"; return 1; }
+
+    # broken managed: missing age-keygen
+    _selftest_managed_age "$r/h-nokg" 1.4.0 "$real_age" "$real_keygen"
+    rm -f "$r/h-nokg/.local/share/lockd/age/1.4.0/bin/age-keygen"
+    r_out=$(HOME="$r/h-nokg" PATH="$r/sys121:$PATH" "$0" --print-age) \
+        || { echo "FAIL: missing-age-keygen fallback"; return 1; }
+    [[ "$r_out" == "system 1.2.1 "* ]] \
+        || { echo "FAIL: missing age-keygen did not fall back: $r_out"; return 1; }
+    grep -q "age-keygen" "$r/h-nokg/.local/state/lockd/update.log" \
+        || { echo "FAIL: fallback reason not logged"; return 1; }
+
+    # broken managed: version check fails
+    local badbin="$r/h-badver/.local/share/lockd/age/1.4.0/bin"
+    mkdir -p "$badbin"
+    printf '#!/bin/sh\nexit 1\n' > "$badbin/age"
+    printf '#!/bin/sh\nexit 1\n' > "$badbin/age-keygen"
+    chmod +x "$badbin/age" "$badbin/age-keygen"
+    ln -sfn 1.4.0 "$r/h-badver/.local/share/lockd/age/current"
+    r_out=$(HOME="$r/h-badver" PATH="$r/sys121:$PATH" "$0" --print-age) \
+        || { echo "FAIL: broken-version fallback"; return 1; }
+    [[ "$r_out" == "system 1.2.1 "* ]] \
+        || { echo "FAIL: failed version check did not fall back: $r_out"; return 1; }
+    grep -q "version check failed" "$r/h-badver/.local/state/lockd/update.log" \
+        || { echo "FAIL: version-check failure reason not logged"; return 1; }
+
+    # no usable age at all fails clearly
+    mkdir -p "$r/nobin" && ln -sf "$(command -v bash)" "$r/nobin/bash"
+    r_out=$(HOME="$r/h-none" PATH="$r/nobin" "$0" --print-age 2>&1) \
+        && { echo "FAIL: no-age run should fail"; return 1; }
+    [[ "$r_out" == *"no usable age"* ]] \
+        || { echo "FAIL: no-age message unclear: $r_out"; return 1; }
+
+    # real run invokes the managed effective age, never the system fixture
+    printf 'managed age payload\n' > "$r/mp.txt"
+    : > "$r/trace"
+    HOME="$r/h-m141" PATH="$r/sys121:$PATH" AGE_TRACE="$r/trace" \
+        LOCKD_DIALOG=tty "$0" --pass "$r/mp.txt" >/dev/null 2>&1 \
+        || { echo "FAIL: managed-age --pass run"; return 1; }
+    [[ -s "$r/mp.txt.age" ]] \
+        || { echo "FAIL: managed age did not encrypt"; return 1; }
+    grep -qF "$r/h-m141/.local/share/lockd/age/current/bin/age -p " "$r/trace" \
+        || { echo "FAIL: managed age -p not invoked"; return 1; }
+    grep -qF "$r/h-m141/.local/share/lockd/age/current/bin/age -d " "$r/trace" \
+        || { echo "FAIL: managed age verify decrypt not invoked"; return 1; }
+    if grep -F "$r/sys121/" "$r/trace" | grep -qv -- '--version$'; then
+        echo "FAIL: system age invoked despite newer managed age"; return 1
+    fi
+
+    # --- version guard (ticket 02): post-quantum operations need >= 1.3,
+    # new key generation needs >= 1.4, passphrase flows still work older,
+    # and no automatic managed-version switch happens behind `current`
+    printf 'guard payload\n' > "$r/guard-newkey.txt"
+    if printf 'y\n' | env HOME="$r/h-newkey" PATH="$r/sys121:$PATH" LOCKD_DIALOG=tty \
+        "$0" "$r/guard-newkey.txt" >"$r/newkey.out" 2>&1; then
+        echo "FAIL: key generation on age 1.2.1 should be refused"; return 1
+    fi
+    grep -q "1.4" "$r/newkey.out" && grep -q -- "--update-age" "$r/newkey.out" \
+        || { echo "FAIL: key-generation guard message not actionable: $(cat "$r/newkey.out")"; return 1; }
+    [[ ! -e "$r/h-newkey/.config/lockd/identity.txt" && ! -e "$r/guard-newkey.txt.age" ]] \
+        || { echo "FAIL: old age silently generated a key or ciphertext"; return 1; }
+
+    # passphrase one-off still works on an old effective age
+    printf 'old passphrase payload\n' > "$r/oldpass.txt"
+    env HOME="$r/h-oldpass" PATH="$r/sys121:$PATH" LOCKD_DIALOG=tty \
+        "$0" --pass "$r/oldpass.txt" >/dev/null 2>&1 \
+        || { echo "FAIL: --pass on old effective age"; return 1; }
+    env HOME="$r/h-oldpass" PATH="$r/sys121:$PATH" LOCKD_DIALOG=tty \
+        "$0" -d "$r/oldpass.txt.age" </dev/null >/dev/null 2>&1 \
+        || { echo "FAIL: --pass decrypt on old effective age"; return 1; }
+    grep -q "old passphrase payload" "$r/oldpass.txt" \
+        || { echo "FAIL: old-age passphrase roundtrip content"; return 1; }
+
+    # decrypting a post-quantum file on old effective age is refused
+    printf 'age-encryption.org/v1\n-> mlkem768x25519 fake\nfake\n' > "$r/pq.age"
+    if env HOME="$r/h-pqfile" PATH="$r/sys121:$PATH" LOCKD_DIALOG=tty \
+        "$0" -d "$r/pq.age" </dev/null >"$r/pqfile.out" 2>&1; then
+        echo "FAIL: PQ file decrypt on age 1.2.1 should be refused"; return 1
+    fi
+    grep -q "post-quantum" "$r/pqfile.out" && grep -q "1\.3" "$r/pqfile.out" \
+        && grep -q -- "--update-age" "$r/pqfile.out" \
+        || { echo "FAIL: PQ-file guard message not actionable: $(cat "$r/pqfile.out")"; return 1; }
+
+    # using a post-quantum identity on old effective age is refused too,
+    # both when encrypting and decrypting, with no temp identity left behind
+    mkdir -p "$r/h-pqid/.config/lockd"
+    printf 'AGE-SECRET-KEY-PQ-1FAKEFIXTURE\n' > "$r/pqkey.txt"
+    local pqwrap
+    pqwrap=$(printf '%q -p -o %q %q' "$real_age" \
+        "$r/h-pqid/.config/lockd/identity.txt" "$r/pqkey.txt")
+    printf 'guardpw\nguardpw\n' | script -qfec "$pqwrap" /dev/null >/dev/null 2>&1 \
+        || { echo "FAIL: could not build PQ identity fixture"; return 1; }
+    mkdir -p "$r/pqid-tmp1" "$r/pqid-tmp2"
+    if printf 'guardpw\nguardpw\nn\n' | env HOME="$r/h-pqid" PATH="$r/sys121:$PATH" \
+        TMPDIR="$r/pqid-tmp1" LOCKD_DIALOG=tty "$0" "$r/guard-newkey.txt" \
+        >"$r/pqid-enc.out" 2>&1; then
+        echo "FAIL: PQ identity encrypt on age 1.2.1 should be refused"; return 1
+    fi
+    grep -q "post-quantum" "$r/pqid-enc.out" && grep -q "1\.3" "$r/pqid-enc.out" \
+        && grep -q -- "--update-age" "$r/pqid-enc.out" \
+        || { echo "FAIL: PQ-identity encrypt guard not actionable: $(cat "$r/pqid-enc.out")"; return 1; }
+    [[ -z "$(ls -A "$r/pqid-tmp1")" ]] \
+        || { echo "FAIL: PQ guard left temp identity (encrypt)"; return 1; }
+    printf 'age-encryption.org/v1\n-> X25519 fake\nfake\n' > "$r/keyed.age"
+    if printf 'guardpw\nguardpw\nn\n' | env HOME="$r/h-pqid" PATH="$r/sys121:$PATH" \
+        TMPDIR="$r/pqid-tmp2" LOCKD_DIALOG=tty "$0" -d "$r/keyed.age" \
+        >"$r/pqid-dec.out" 2>&1; then
+        echo "FAIL: PQ identity decrypt on age 1.2.1 should be refused"; return 1
+    fi
+    grep -q "post-quantum" "$r/pqid-dec.out" && grep -q "1\.3" "$r/pqid-dec.out" \
+        || { echo "FAIL: PQ-identity decrypt guard not actionable: $(cat "$r/pqid-dec.out")"; return 1; }
+    [[ -z "$(ls -A "$r/pqid-tmp2")" ]] \
+        || { echo "FAIL: PQ guard left temp identity (decrypt)"; return 1; }
+
+    # no automatic switch to a sibling managed version: only `current` counts
+    _selftest_managed_age "$r/h-roll" 1.2.1 "$real_age" "$real_keygen"
+    _selftest_age_fixture "$r/h-roll/.local/share/lockd/age/1.4.0/bin" 1.4.0 "$real_age" "$real_keygen"
+    r_out=$(HOME="$r/h-roll" PATH="$r/sys121:$PATH" "$0" --print-age) \
+        || { echo "FAIL: managed-current rollback resolution"; return 1; }
+    [[ "$r_out" == "managed 1.2.1 "* ]] \
+        || { echo "FAIL: lockd used a sibling managed version: $r_out"; return 1; }
+    if env HOME="$r/h-roll" PATH="$r/sys121:$PATH" LOCKD_DIALOG=tty \
+        "$0" -d "$r/pq.age" </dev/null >"$r/roll.out" 2>&1; then
+        echo "FAIL: old managed current should refuse PQ file, not use sibling"; return 1
+    fi
+    grep -q "post-quantum" "$r/roll.out" \
+        || { echo "FAIL: rollback guard message wrong: $(cat "$r/roll.out")"; return 1; }
+
+    # --- update check (ticket 03): on-demand --check-age reports versions,
+    # distinguishes up-to-date / update-available / failure, logs, notifies
+    # on failure, and normal encrypt/decrypt runs never touch the network
+    mkdir -p "$r/curl-ok" "$r/curl-fail" "$r/notify"
+    cat > "$r/curl-ok/curl" <<'EOF'
+#!/bin/sh
+cat "$CURL_FIXTURE"
+EOF
+    cat > "$r/curl-fail/curl" <<'EOF'
+#!/bin/sh
+exit 7
+EOF
+    cat > "$r/notify/notify-send" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$NOTIFY_OUT"
+EOF
+    chmod +x "$r/curl-ok/curl" "$r/curl-fail/curl" "$r/notify/notify-send"
+    cat > "$r/latest-140.json" <<'EOF'
+{"tag_name":"v1.4.0","name":"v1.4.0","prerelease":false,"draft":false,"html_url":"https://github.com/FiloSottile/age/releases/tag/v1.4.0","body":"post-quantum by default"}
+EOF
+    local chk_rc
+    if env HOME="$r/h-m141" PATH="$r/curl-ok:$r/sys121:$PATH" CURL_FIXTURE="$r/latest-140.json" \
+        LOCKD_DIALOG=tty "$0" --check-age >"$r/chk-up.out" 2>&1; then chk_rc=0; else chk_rc=$?; fi
+    [[ "$chk_rc" -eq 0 ]] \
+        || { echo "FAIL: up-to-date --check-age exit $chk_rc: $(cat "$r/chk-up.out")"; return 1; }
+    grep -q "managed age:.*1\.4\.0" "$r/chk-up.out" \
+        && grep -q "system age:.*1\.2\.1" "$r/chk-up.out" \
+        && grep -q "effective age:.*managed 1\.4\.0" "$r/chk-up.out" \
+        && grep -q "latest upstream:.*1\.4\.0" "$r/chk-up.out" \
+        && grep -qi "up to date" "$r/chk-up.out" \
+        || { echo "FAIL: up-to-date --check-age output: $(cat "$r/chk-up.out")"; return 1; }
+    grep -q "update check started" "$r/h-m141/.local/state/lockd/update.log" \
+        && grep -qi "up to date" "$r/h-m141/.local/state/lockd/update.log" \
+        || { echo "FAIL: up-to-date check not logged"; return 1; }
+
+    if env HOME="$r/h-sys" PATH="$r/curl-ok:$r/sys121:$PATH" CURL_FIXTURE="$r/latest-140.json" \
+        LOCKD_DIALOG=tty "$0" --check-age >"$r/chk-avail.out" 2>&1; then chk_rc=0; else chk_rc=$?; fi
+    [[ "$chk_rc" -eq 10 ]] \
+        || { echo "FAIL: update-available --check-age exit $chk_rc: $(cat "$r/chk-avail.out")"; return 1; }
+    grep -q "managed age:" "$r/chk-avail.out" \
+        && grep -q "effective age:.*system 1\.2\.1" "$r/chk-avail.out" \
+        && grep -q "latest upstream:.*1\.4\.0" "$r/chk-avail.out" \
+        && grep -qi "update available" "$r/chk-avail.out" \
+        && grep -q -- "--update-age" "$r/chk-avail.out" \
+        || { echo "FAIL: update-available --check-age output: $(cat "$r/chk-avail.out")"; return 1; }
+    grep -qi "update available" "$r/h-sys/.local/state/lockd/update.log" \
+        || { echo "FAIL: available check not logged"; return 1; }
+
+    : > "$r/notify.out"
+    if env HOME="$r/h-sys" PATH="$r/curl-fail:$r/notify:$r/sys121:$PATH" \
+        DISPLAY=:0 NOTIFY_OUT="$r/notify.out" LOCKD_DIALOG=tty \
+        "$0" --check-age >"$r/chk-fail.out" 2>&1; then chk_rc=0; else chk_rc=$?; fi
+    [[ "$chk_rc" -eq 1 ]] \
+        || { echo "FAIL: failed --check-age exit $chk_rc: $(cat "$r/chk-fail.out")"; return 1; }
+    grep -qi "check failed" "$r/chk-fail.out" \
+        || { echo "FAIL: failed --check-age output: $(cat "$r/chk-fail.out")"; return 1; }
+    grep -q "update check started" "$r/h-sys/.local/state/lockd/update.log" \
+        && grep -qi "update check failed" "$r/h-sys/.local/state/lockd/update.log" \
+        || { echo "FAIL: failed check not logged"; return 1; }
+    grep -q "I couldn't check age updates" "$r/notify.out" \
+        || { echo "FAIL: failed check did not notify: $(cat "$r/notify.out")"; return 1; }
+
+    # --- apply update (ticket 04): asset selection, checksum fail-closed,
+    # missing binaries/digest, sanity version+roundtrip, atomic switch,
+    # retention of previous two, lock serialization
+    local u="$t/upd" u_rc ug_top u_digest
+    mkdir -p "$u/uname-linux" "$u/uname-plan9" "$u/curl"
+    cat > "$u/uname-linux/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+  -m) echo x86_64 ;;
+  *)  echo Linux ;;
+esac
+EOF
+    cat > "$u/uname-plan9/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+  -m) echo x86_64 ;;
+  *)  echo Plan9 ;;
+esac
+EOF
+    cat > "$u/curl/curl" <<'EOF'
+#!/bin/sh
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -H|-A|--connect-timeout|--max-time) shift 2 ;;
+    --) shift ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[ -n "${CURL_TRACE:-}" ] && printf '%s\n' "$url" >> "$CURL_TRACE"
+if [ -n "$out" ]; then
+  cp "$CURL_TARBALL" "$out"
+else
+  cat "$CURL_API"
+fi
+EOF
+    chmod +x "$u/uname-linux/uname" "$u/uname-plan9/uname" "$u/curl/curl"
+    _selftest_age_fixture "$u/base-bin" 1.4.0 "$real_age" "$real_keygen"
+    printf '#!/bin/sh\necho "age-inspect fixture $1"\n' > "$u/base-bin/age-inspect"
+    chmod +x "$u/base-bin/age-inspect"
+    ug_top="age-v1.4.0-linux-amd64"
+    _selftest_update_tarball "$u/good.tar.gz" "$u/base-bin" "$ug_top"
+    u_digest=$(sha256sum "$u/good.tar.gz" | awk '{print $1}')
+    _selftest_release_json "$u/release-good.json" "$u_digest" "$ug_top.tar.gz"
+
+    # success: updates, switches atomically, keeps active + previous two
+    local uh="$u/succ"
+    _selftest_managed_age "$uh" 1.3.0 "$real_age" "$real_keygen"
+    _selftest_age_fixture "$uh/.local/share/lockd/age/1.0.0/bin" 1.0.0 "$real_age" "$real_keygen"
+    _selftest_age_fixture "$uh/.local/share/lockd/age/1.2.1/bin" 1.2.1 "$real_age" "$real_keygen"
+    : > "$u/trace-succ"
+    if env HOME="$uh" PATH="$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-good.json" CURL_TARBALL="$u/good.tar.gz" \
+        CURL_TRACE="$u/trace-succ" LOCKD_DIALOG=tty \
+        "$0" --update-age >"$u/succ.out" 2>&1; then u_rc=0; else u_rc=$?; fi
+    [[ "$u_rc" -eq 0 ]] \
+        || { echo "FAIL: --update-age success exit $u_rc: $(cat "$u/succ.out")"; return 1; }
+    grep -qi "updated managed age" "$u/succ.out" && grep -q "1\.4\.0" "$u/succ.out" \
+        || { echo "FAIL: --update-age success output: $(cat "$u/succ.out")"; return 1; }
+    [[ "$(readlink "$uh/.local/share/lockd/age/current")" == "1.4.0" ]] \
+        || { echo "FAIL: current symlink not switched to 1.4.0"; return 1; }
+    local ubase="$uh/.local/share/lockd/age/1.4.0"
+    [[ -x "$ubase/bin/age" && -x "$ubase/bin/age-keygen" && -x "$ubase/bin/age-inspect" && -f "$ubase/LICENSE" ]] \
+        || { echo "FAIL: installed managed age missing required files"; return 1; }
+    [[ -d "$uh/.local/share/lockd/age/1.3.0" && -d "$uh/.local/share/lockd/age/1.2.1" && ! -e "$uh/.local/share/lockd/age/1.0.0" ]] \
+        || { echo "FAIL: retention should keep previous two versions"; return 1; }
+    grep -qF "https://example.invalid/$ug_top.tar.gz" "$u/trace-succ" \
+        && ! grep -q "arm64" "$u/trace-succ" \
+        || { echo "FAIL: wrong release asset downloaded: $(cat "$u/trace-succ")"; return 1; }
+    grep -q "update-age started" "$uh/.local/state/lockd/update.log" \
+        && grep -qi "verified" "$uh/.local/state/lockd/update.log" \
+        && grep -qi "sanity" "$uh/.local/state/lockd/update.log" \
+        && grep -qi "activated" "$uh/.local/state/lockd/update.log" \
+        || { echo "FAIL: update steps not logged"; return 1; }
+    [[ -z "$(find "$uh/.local/share/lockd/age" -maxdepth 1 -name '.stage-*')" && ! -e "$uh/.local/state/lockd/update.lock" ]] \
+        || { echo "FAIL: update left staging or lock behind"; return 1; }
+
+    # checksum mismatch fails closed, leaves active untouched
+    local bh="$u/badsum"
+    _selftest_managed_age "$bh" 1.2.1 "$real_age" "$real_keygen"
+    _selftest_release_json "$u/release-badsum.json" "$(printf '0%.0s' {1..64})" "$ug_top.tar.gz"
+    if env HOME="$bh" PATH="$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-badsum.json" CURL_TARBALL="$u/good.tar.gz" \
+        LOCKD_DIALOG=tty "$0" --update-age >"$u/badsum.out" 2>&1; then u_rc=0; else u_rc=$?; fi
+    [[ "$u_rc" -eq 1 ]] && grep -qi "checksum" "$u/badsum.out" \
+        && [[ "$(readlink "$bh/.local/share/lockd/age/current")" == "1.2.1" ]] \
+        && [[ ! -e "$bh/.local/share/lockd/age/1.4.0" ]] \
+        && grep -qi "checksum" "$bh/.local/state/lockd/update.log" \
+        || { echo "FAIL: checksum mismatch not fail-closed: $(cat "$u/badsum.out")"; return 1; }
+    [[ -z "$(find "$bh/.local/share/lockd/age" -maxdepth 1 -name '.stage-*')" ]] \
+        || { echo "FAIL: checksum failure left staging"; return 1; }
+
+    # missing digest fails closed
+    local nh="$u/nodigest"
+    _selftest_managed_age "$nh" 1.2.1 "$real_age" "$real_keygen"
+    _selftest_release_json "$u/release-nodigest.json" "" "$ug_top.tar.gz"
+    if env HOME="$nh" PATH="$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-nodigest.json" CURL_TARBALL="$u/good.tar.gz" \
+        LOCKD_DIALOG=tty "$0" --update-age >"$u/nodigest.out" 2>&1; then u_rc=0; else u_rc=$?; fi
+    [[ "$u_rc" -eq 1 ]] && grep -qi "digest" "$u/nodigest.out" \
+        && [[ "$(readlink "$nh/.local/share/lockd/age/current")" == "1.2.1" ]] \
+        && [[ ! -e "$nh/.local/share/lockd/age/1.4.0" ]] \
+        || { echo "FAIL: missing digest not fail-closed: $(cat "$u/nodigest.out")"; return 1; }
+
+    # missing required binary fails closed
+    local mh="$u/missing" mb="$u/missing-bin"
+    mkdir -p "$mb"
+    cp "$u/base-bin/age" "$u/base-bin/age-keygen" "$mb/"
+    _selftest_update_tarball "$u/missing.tar.gz" "$mb" "$ug_top"
+    _selftest_release_json "$u/release-missing.json" \
+        "$(sha256sum "$u/missing.tar.gz" | awk '{print $1}')" "$ug_top.tar.gz"
+    _selftest_managed_age "$mh" 1.2.1 "$real_age" "$real_keygen"
+    if env HOME="$mh" PATH="$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-missing.json" CURL_TARBALL="$u/missing.tar.gz" \
+        LOCKD_DIALOG=tty "$0" --update-age >"$u/missing.out" 2>&1; then u_rc=0; else u_rc=$?; fi
+    [[ "$u_rc" -eq 1 ]] && grep -qi "missing age-inspect" "$u/missing.out" \
+        && [[ "$(readlink "$mh/.local/share/lockd/age/current")" == "1.2.1" ]] \
+        && [[ ! -e "$mh/.local/share/lockd/age/1.4.0" ]] \
+        || { echo "FAIL: missing binary not fail-closed: $(cat "$u/missing.out")"; return 1; }
+
+    # version mismatch fails sanity check before activation
+    local vh="$u/ver139" vb="$u/ver139-bin"
+    _selftest_age_fixture "$vb" 1.3.9 "$real_age" "$real_keygen"
+    printf '#!/bin/sh\nexit 0\n' > "$vb/age-inspect"; chmod +x "$vb/age-inspect"
+    _selftest_update_tarball "$u/ver139.tar.gz" "$vb" "$ug_top"
+    _selftest_release_json "$u/release-ver139.json" \
+        "$(sha256sum "$u/ver139.tar.gz" | awk '{print $1}')" "$ug_top.tar.gz"
+    _selftest_managed_age "$vh" 1.2.1 "$real_age" "$real_keygen"
+    if env HOME="$vh" PATH="$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-ver139.json" CURL_TARBALL="$u/ver139.tar.gz" \
+        LOCKD_DIALOG=tty "$0" --update-age >"$u/ver139.out" 2>&1; then u_rc=0; else u_rc=$?; fi
+    [[ "$u_rc" -eq 1 ]] && grep -qi "version" "$u/ver139.out" && grep -q "1\.3\.9" "$u/ver139.out" \
+        && [[ "$(readlink "$vh/.local/share/lockd/age/current")" == "1.2.1" ]] \
+        && [[ ! -e "$vh/.local/share/lockd/age/1.4.0" ]] \
+        || { echo "FAIL: version mismatch not caught: $(cat "$u/ver139.out")"; return 1; }
+
+    # failed sanity roundtrip prevents activation
+    local rh="$u/roundtrip" rb="$u/rt-bin"
+    _selftest_age_fixture "$rb" 1.4.0 "$real_age" "$real_keygen"
+    cat > "$rb/age" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.4.0; exit 0; fi
+exit 1
+EOF
+    chmod +x "$rb/age"
+    printf '#!/bin/sh\nexit 0\n' > "$rb/age-inspect"; chmod +x "$rb/age-inspect"
+    _selftest_update_tarball "$u/rt.tar.gz" "$rb" "$ug_top"
+    _selftest_release_json "$u/release-rt.json" \
+        "$(sha256sum "$u/rt.tar.gz" | awk '{print $1}')" "$ug_top.tar.gz"
+    _selftest_managed_age "$rh" 1.2.1 "$real_age" "$real_keygen"
+    if env HOME="$rh" PATH="$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-rt.json" CURL_TARBALL="$u/rt.tar.gz" \
+        LOCKD_DIALOG=tty "$0" --update-age >"$u/rt.out" 2>&1; then u_rc=0; else u_rc=$?; fi
+    [[ "$u_rc" -eq 1 ]] && grep -qi "roundtrip" "$u/rt.out" \
+        && [[ "$(readlink "$rh/.local/share/lockd/age/current")" == "1.2.1" ]] \
+        && [[ ! -e "$rh/.local/share/lockd/age/1.4.0" ]] \
+        || { echo "FAIL: roundtrip failure not caught: $(cat "$u/rt.out")"; return 1; }
+
+    # unsupported platform reports clearly and keeps active untouched
+    local xh="$u/unsup"
+    _selftest_managed_age "$xh" 1.2.1 "$real_age" "$real_keygen"
+    : > "$u/trace-unsup"
+    if env HOME="$xh" PATH="$u/curl:$u/uname-plan9:$r/sys121:$PATH" \
+        CURL_API="$u/release-good.json" CURL_TARBALL="$u/good.tar.gz" \
+        CURL_TRACE="$u/trace-unsup" LOCKD_DIALOG=tty \
+        "$0" --update-age >"$u/unsup.out" 2>&1; then u_rc=0; else u_rc=$?; fi
+    [[ "$u_rc" -eq 1 ]] && grep -qi "unsupported" "$u/unsup.out" \
+        && ! grep -qF "$ug_top.tar.gz" "$u/trace-unsup" \
+        && [[ "$(readlink "$xh/.local/share/lockd/age/current")" == "1.2.1" ]] \
+        && grep -qi "unsupported" "$xh/.local/state/lockd/update.log" \
+        || { echo "FAIL: unsupported platform handling: $(cat "$u/unsup.out")"; return 1; }
+
+    # lock contention serializes checks and updates
+    local lh2="$u/lock" llock
+    _selftest_managed_age "$lh2" 1.2.1 "$real_age" "$real_keygen"
+    llock="$lh2/.local/state/lockd/update.lock"
+    mkdir -p "$llock"
+    printf '%s\n' "$$" > "$llock/pid"
+    : > "$u/trace-lock"
+    if env HOME="$lh2" PATH="$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-good.json" CURL_TARBALL="$u/good.tar.gz" \
+        CURL_TRACE="$u/trace-lock" LOCKD_DIALOG=tty \
+        "$0" --update-age >"$u/lock-upd.out" 2>&1; then u_rc=0; else u_rc=$?; fi
+    [[ "$u_rc" -eq 1 ]] && grep -Eqi "already running|in progress" "$u/lock-upd.out" \
+        && [[ ! -s "$u/trace-lock" ]] && [[ "$(readlink "$lh2/.local/share/lockd/age/current")" == "1.2.1" ]] \
+        || { echo "FAIL: update lock contention: $(cat "$u/lock-upd.out")"; return 1; }
+    if env HOME="$lh2" PATH="$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-good.json" CURL_TARBALL="$u/good.tar.gz" \
+        CURL_TRACE="$u/trace-lock" LOCKD_DIALOG=tty \
+        "$0" --check-age >"$u/lock-chk.out" 2>&1; then u_rc=0; else u_rc=$?; fi
+    [[ "$u_rc" -eq 1 ]] && grep -Eqi "already running|in progress" "$u/lock-chk.out" \
+        && [[ ! -s "$u/trace-lock" ]] \
+        || { echo "FAIL: check lock contention: $(cat "$u/lock-chk.out")"; return 1; }
+    rm -rf "$llock"
+
+    # --- update offer dialog + snooze (ticket 05): content/title/excerpt,
+    # Details opens release page, Not now snoozes scheduled offers,
+    # newer release re-offers, manual check still reports, non-GUI prints
+    # command, Update now runs apply flow and reports success/failure
+    local v="$t/offer" v_rc
+    mkdir -p "$v/dialog" "$v/open"
+    cat > "$v/dialog/zenity" <<'EOF'
+#!/bin/sh
+[ -n "${ZENITY_ARGS:-}" ] && printf '%s\n' "$@" > "$ZENITY_ARGS"
+printf '%s\n' "${ZENITY_CHOICE:-}"
+EOF
+    cat > "$v/open/xdg-open" <<'EOF'
+#!/bin/sh
+[ -n "${XDG_OPEN_OUT:-}" ] && printf '%s\n' "$*" >> "$XDG_OPEN_OUT"
+exit 0
+EOF
+    chmod +x "$v/dialog/zenity" "$v/open/xdg-open"
+    _selftest_release_json "$v/release-140.json" "$u_digest" "$ug_top.tar.gz" \
+        "v1.4.0" "age v1.4.0: post-quantum by default" \
+        "Post-quantum keys are now the default.\\nLegacy keys raise warnings."
+    _selftest_release_json "$v/release-150.json" "$u_digest" \
+        "age-v1.5.0-linux-amd64.tar.gz" "v1.5.0" "age v1.5.0: next release" \
+        "Next release notes here.\\nMore changes."
+
+    # Details: shows full offer content + three choices, opens release URL
+    local vh="$v/h-details"
+    _selftest_managed_age "$vh" 1.2.1 "$real_age" "$real_keygen"
+    : > "$v/trace-details"; : > "$v/open-details"
+    if env HOME="$vh" PATH="$v/dialog:$v/open:$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$v/release-140.json" CURL_TARBALL="$u/good.tar.gz" \
+        CURL_TRACE="$v/trace-details" LOCKD_DIALOG=zenity ZENITY_CHOICE=details \
+        ZENITY_ARGS="$v/args-details" XDG_OPEN_OUT="$v/open-details" \
+        "$0" --check-age >"$v/details.out" 2>&1; then v_rc=0; else v_rc=$?; fi
+    [[ "$v_rc" -eq 10 ]] && [[ -f "$v/args-details" ]] \
+        && grep -q "1\.2\.1" "$v/args-details" && grep -q "1\.4\.0" "$v/args-details" \
+        && grep -q "age v1\.4\.0: post-quantum by default" "$v/args-details" \
+        && grep -q "Post-quantum keys are now the default" "$v/args-details" \
+        && grep -q "Update now" "$v/args-details" && grep -q "Not now" "$v/args-details" \
+        && grep -q "Details" "$v/args-details" \
+        && grep -qF "https://github.com/FiloSottile/age/releases/tag/v1.4.0" "$v/open-details" \
+        && [[ ! -e "$vh/.local/state/lockd/snooze" ]] \
+        && [[ "$(readlink "$vh/.local/share/lockd/age/current")" == "1.2.1" ]] \
+        && [[ ! -e "$vh/.local/share/lockd/age/1.4.0" ]] \
+        && ! grep -qF "$ug_top.tar.gz" "$v/trace-details" \
+        || { echo "FAIL: Details offer content/open: $(cat "$v/details.out") args=$(cat "$v/args-details" 2>/dev/null)"; return 1; }
+    grep -q "update offer shown" "$vh/.local/state/lockd/update.log" \
+        && grep -q "Details" "$vh/.local/state/lockd/update.log" \
+        || { echo "FAIL: Details not logged"; return 1; }
+
+    # Not now stores snooze for that release
+    local sh2="$v/h-snooze"
+    _selftest_managed_age "$sh2" 1.2.1 "$real_age" "$real_keygen"
+    if env HOME="$sh2" PATH="$v/dialog:$v/open:$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$v/release-140.json" CURL_TARBALL="$u/good.tar.gz" \
+        LOCKD_DIALOG=zenity ZENITY_CHOICE=snooze ZENITY_ARGS="$v/args-snooze" \
+        "$0" --check-age >"$v/snooze.out" 2>&1; then v_rc=0; else v_rc=$?; fi
+    [[ "$v_rc" -eq 10 ]] \
+        && [[ "$(cat "$sh2/.local/state/lockd/snooze" 2>/dev/null)" == "1.4.0" ]] \
+        && grep -q "Not now" "$sh2/.local/state/lockd/update.log" \
+        && grep -q "snoozed 1.4.0" "$sh2/.local/state/lockd/update.log" \
+        || { echo "FAIL: Not now snooze: $(cat "$v/snooze.out")"; return 1; }
+
+    # manual check still reports/offers a snoozed release
+    : > "$v/open-manual"
+    if env HOME="$sh2" PATH="$v/dialog:$v/open:$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$v/release-140.json" CURL_TARBALL="$u/good.tar.gz" \
+        LOCKD_DIALOG=zenity ZENITY_CHOICE=details ZENITY_ARGS="$v/args-manual" \
+        XDG_OPEN_OUT="$v/open-manual" "$0" --check-age >"$v/manual.out" 2>&1; then v_rc=0; else v_rc=$?; fi
+    [[ "$v_rc" -eq 10 ]] && grep -q "1\.4\.0" "$v/manual.out" \
+        && [[ -f "$v/args-manual" ]] && grep -q "1\.4\.0" "$v/args-manual" \
+        && [[ "$(cat "$sh2/.local/state/lockd/snooze")" == "1.4.0" ]] \
+        || { echo "FAIL: manual check must report snoozed release: $(cat "$v/manual.out")"; return 1; }
+
+    # scheduled check does not re-offer the snoozed release
+    rm -f "$v/args-sched" "$v/open-sched"
+    : > "$v/trace-sched"
+    if env HOME="$sh2" PATH="$v/dialog:$v/open:$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$v/release-140.json" CURL_TARBALL="$u/good.tar.gz" \
+        CURL_TRACE="$v/trace-sched" LOCKD_DIALOG=zenity LOCKD_SCHEDULED=1 \
+        ZENITY_CHOICE=details ZENITY_ARGS="$v/args-sched" XDG_OPEN_OUT="$v/open-sched" \
+        "$0" --check-age >"$v/sched.out" 2>&1; then v_rc=0; else v_rc=$?; fi
+    [[ "$v_rc" -eq 10 ]] && grep -q "1\.4\.0" "$v/sched.out" \
+        && grep -qi "snooz" "$v/sched.out" \
+        && [[ ! -e "$v/args-sched" ]] && [[ ! -e "$v/open-sched" ]] \
+        && ! grep -qF "$ug_top.tar.gz" "$v/trace-sched" \
+        || { echo "FAIL: scheduled snoozed check re-offered: $(cat "$v/sched.out") args=$(cat "$v/args-sched" 2>/dev/null)"; return 1; }
+
+    # a newer release prompts again on a scheduled check
+    if env HOME="$sh2" PATH="$v/dialog:$v/open:$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$v/release-150.json" CURL_TARBALL="$u/good.tar.gz" \
+        LOCKD_DIALOG=zenity LOCKD_SCHEDULED=1 ZENITY_CHOICE=snooze \
+        ZENITY_ARGS="$v/args-150" "$0" --check-age >"$v/newer.out" 2>&1; then v_rc=0; else v_rc=$?; fi
+    [[ "$v_rc" -eq 10 ]] && [[ -f "$v/args-150" ]] \
+        && grep -q "1\.5\.0" "$v/args-150" \
+        && [[ "$(cat "$sh2/.local/state/lockd/snooze")" == "1.5.0" ]] \
+        || { echo "FAIL: newer release not re-offered: $(cat "$v/newer.out") args=$(cat "$v/args-150" 2>/dev/null)"; return 1; }
+
+    # non-GUI mode prints versions and command, never calls a dialog
+    local gh="$v/h-nogui"
+    _selftest_managed_age "$gh" 1.2.1 "$real_age" "$real_keygen"
+    rm -f "$v/args-nogui" "$v/open-nogui"
+    if env -u DISPLAY -u WAYLAND_DISPLAY -u LOCKD_DIALOG HOME="$gh" \
+        PATH="$v/dialog:$v/open:$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$v/release-140.json" CURL_TARBALL="$u/good.tar.gz" \
+        ZENITY_CHOICE=details ZENITY_ARGS="$v/args-nogui" \
+        XDG_OPEN_OUT="$v/open-nogui" "$0" --check-age >"$v/nogui.out" 2>&1; then v_rc=0; else v_rc=$?; fi
+    [[ "$v_rc" -eq 10 ]] && grep -q "1\.2\.1" "$v/nogui.out" \
+        && grep -q "1\.4\.0" "$v/nogui.out" \
+        && grep -q "run: lockd --update-age" "$v/nogui.out" \
+        && [[ ! -e "$v/args-nogui" ]] && [[ ! -e "$v/open-nogui" ]] \
+        || { echo "FAIL: non-GUI check output/dialog: $(cat "$v/nogui.out")"; return 1; }
+
+    # Update now runs the apply flow and reports success
+    local nh2="$v/h-now"
+    _selftest_managed_age "$nh2" 1.2.1 "$real_age" "$real_keygen"
+    if env HOME="$nh2" PATH="$v/dialog:$v/open:$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$v/release-140.json" CURL_TARBALL="$u/good.tar.gz" \
+        LOCKD_DIALOG=zenity ZENITY_CHOICE=update ZENITY_ARGS="$v/args-update" \
+        "$0" --check-age >"$v/update-ok.out" 2>&1; then v_rc=0; else v_rc=$?; fi
+    [[ "$v_rc" -eq 0 ]] && grep -qi "updated managed age" "$v/update-ok.out" \
+        && [[ "$(readlink "$nh2/.local/share/lockd/age/current")" == "1.4.0" ]] \
+        && [[ -x "$nh2/.local/share/lockd/age/1.4.0/bin/age" ]] \
+        && grep -q "Update now" "$nh2/.local/state/lockd/update.log" \
+        && grep -qi "activated" "$nh2/.local/state/lockd/update.log" \
+        || { echo "FAIL: Update now success: rc=$v_rc $(cat "$v/update-ok.out")"; return 1; }
+
+    # Update now failure propagates and leaves active untouched
+    local ih="$v/h-fail"
+    _selftest_managed_age "$ih" 1.2.1 "$real_age" "$real_keygen"
+    if env HOME="$ih" PATH="$v/dialog:$v/open:$u/curl:$u/uname-linux:$r/sys121:$PATH" \
+        CURL_API="$u/release-badsum.json" CURL_TARBALL="$u/good.tar.gz" \
+        LOCKD_DIALOG=zenity ZENITY_CHOICE=update ZENITY_ARGS="$v/args-fail" \
+        "$0" --check-age >"$v/update-bad.out" 2>&1; then v_rc=0; else v_rc=$?; fi
+    [[ "$v_rc" -eq 1 ]] && grep -qi "checksum" "$v/update-bad.out" \
+        && grep -qi "update failed" "$v/update-bad.out" \
+        && [[ "$(readlink "$ih/.local/share/lockd/age/current")" == "1.2.1" ]] \
+        && [[ ! -e "$ih/.local/share/lockd/age/1.4.0" ]] \
+        || { echo "FAIL: Update now failure: rc=$v_rc $(cat "$v/update-bad.out")"; return 1; }
+
+    # --- update log: past 1 MB rotates to a gzipped archive and keeps 10
+    local lh="$r/h-log" ld="$r/h-log/.local/state/lockd" lnew
+    mkdir -p "$ld/archive"
+    head -c 1048577 /dev/zero | tr '\0' 'x' > "$ld/update.log"
+    local li
+    for li in $(seq -w 1 11); do
+        printf 'old archive %s\n' "$li" | gzip > "$ld/archive/update-20260101T0000$li.log.gz"
+    done
+    r_out=$(HOME="$lh" PATH="$r/sys121:$PATH" "$0" --print-age) \
+        || { echo "FAIL: rotation run"; return 1; }
+    local narch
+    narch=$(find "$ld/archive" -name 'update-*.log.gz' | wc -l)
+    [[ "$narch" -eq 10 ]] \
+        || { echo "FAIL: archive retention ($narch, want 10)"; return 1; }
+    [[ ! -e "$ld/archive/update-20260101T000001.log.gz" ]] \
+        || { echo "FAIL: oldest archive not pruned"; return 1; }
+    [[ -s "$ld/update.log" && $(stat -c %s "$ld/update.log") -lt 1048576 ]] \
+        || { echo "FAIL: fresh log not reset below 1 MB"; return 1; }
+    gzip -t "$ld"/archive/update-*.log.gz \
+        || { echo "FAIL: archive gzip invalid"; return 1; }
+    lnew=$(ls -1t "$ld"/archive/update-*.log.gz | head -1)
+    gzip -dc "$lnew" | grep -q '^x' \
+        || { echo "FAIL: rotated log content lost"; return 1; }
+    grep -q "effective age:" "$ld/update.log" \
+        || { echo "FAIL: effective age selection not logged"; return 1; }
+    echo "selftest: PASS (file + directory roundtrips, wipe semantics, backend walk, clipboard chain, ctx scripts, real-flow decrypt + zero residue, backup-restore incl. hostile metadata, one-offs + receipt book + inspect, effective age resolution/fallback, update log rotation, version guard, update check, apply update, update offer/snooze)"
 }
 
 pick_files() {  # -> paths on stdout (empty on cancel)
@@ -738,11 +2026,15 @@ cleanup_ids() {  # shred the unlocked temp identity + remove its workdir
 }
 
 do_encrypt() {
-    need age; need age-keygen
+    age_resolve || die "$EFF_AGE_ERROR"
+    [[ -n "$EFF_AGE_KEYGEN" ]] || die "age-keygen not found beside effective age"
     ensure_key
     TMPID=$(unlock_identity)
     trap 'cleanup_ids; [[ -n "${VFDIR:-}" ]] && rm -rf "${VFDIR}"; [[ -n "${STAGE:-}" ]] && rm -rf "${STAGE}"; VFDIR=""; STAGE=""' EXIT
-    local pub; pub=$(age-keygen -y "$TMPID")
+    if age_identity_is_pq "$TMPID"; then
+        age_require 1.3 "using a post-quantum key"
+    fi
+    local pub; pub=$("$EFF_AGE_KEYGEN" -y "$TMPID")
 
     local paths=("$@")
     if (( ${#paths[@]} == 0 )); then
@@ -757,10 +2049,10 @@ do_encrypt() {
             base="$(basename "$p").tar.gz.age"
             out="$(dirname "$p")/$base"
             tar -C "$(dirname "$p")" -czf - "$(basename "$p")" \
-                | age -r "$pub" -o "$out"
+                | "$EFF_AGE" -r "$pub" -o "$out"
         else
             out="${p}.age"
-            age -r "$pub" -o "$out" "$p"
+            "$EFF_AGE" -r "$pub" -o "$out" "$p"
         fi
         [[ -s "$out" ]] || { dlg_err "encryption produced nothing: $out"; return 1; }
         # verify-then-shred: the wipe rule can never lie. Files byte-compare;
@@ -787,7 +2079,7 @@ do_encrypt() {
         VFDIR="$vdir"
         local vcmp; vcmp="$vdir/verify"        # non-existent: age writes fresh
         local ok=0
-        if age -d -i "$TMPID" -o "$vcmp" "$out" 2>/dev/null; then
+        if "$EFF_AGE" -d -i "$TMPID" -o "$vcmp" "$out" 2>/dev/null; then
             if [[ -d "$p" ]]; then
                 local vext="$vdir/extract"
                 mkdir -p "$vext"
@@ -882,13 +2174,14 @@ do_shred() {
 do_inspect() {  # --inspect: metadata without decrypting - which age(s)
     # can open it. A native peek first (works on Debian's age 1.2.1);
     # age-inspect(1) (age >= 1.3, when Debian ships it) gets the stage.
+    age_resolve || true
     local paths=("$@")
     local p ver stanzas nrec
     for p in "${paths[@]}"; do
         if [[ ! -f "$p" ]]; then say "skip: $p (missing)"; continue; fi
-        if command -v age-inspect >/dev/null 2>&1; then
+        if [[ -n "$EFF_AGE_INSPECT" ]]; then
             say "== $p"
-            age-inspect "$p" 2>/dev/null || say "  inspect had nothing to say"
+            "$EFF_AGE_INSPECT" "$p" 2>/dev/null || say "  inspect had nothing to say"
             continue
         fi
         if ! head -c 64 "$p" | grep -aq "age-encryption.org/v"; then
@@ -940,7 +2233,7 @@ oneoff_pw_for() {  # $1 = the .age one-off -> passphrase on stdout.
             mapfile -t f <<<"$out"
             cand="${f[0]}"; unset f out
         fi
-        if printf '%s\n' "$cand" | script -qfec "age -d $(printf %q "$1")" /dev/null >/dev/null 2>&1; then
+        if printf '%s\n' "$cand" | script -qfec "$(printf '%q -d %q' "$EFF_AGE" "$1")" /dev/null >/dev/null 2>&1; then
             printf '%s' "$cand"
             return 0
         fi
@@ -961,7 +2254,8 @@ do_pass() {  # --pass: one-off locks. lockd picks the passphrase (age-grade
     # words can open the file with ANY age implementation; nobody else
     # ever could. Deleting the receipt line deletes future access,
     # deliberately.
-    need age; need script
+    age_resolve || die "$EFF_AGE_ERROR"
+    need script
     mkdir -p "$CONFIG_DIR"; chmod 700 "$CONFIG_DIR" 2>/dev/null || true
     touch "$ONOFFS" 2>/dev/null || die "cannot create the receipt book: $ONOFFS"
     chmod 600 "$ONOFFS" 2>/dev/null || true
@@ -996,7 +2290,7 @@ do_pass() {  # --pass: one-off locks. lockd picks the passphrase (age-grade
             cp -f -- "$p" "$srcpath" && chmod 700 "$stage"
         fi
         # lockd picks the words: empty passphrase -> age autogenerates
-        printf '\n\n' | script -qfec "age -p -o $(printf %q "$out") $(printf %q "$srcpath")" \
+        printf '\n\n' | script -qfec "$(printf '%q -p -o %q %q' "$EFF_AGE" "$out" "$srcpath")" \
             "$stage/cap" >/dev/null 2>&1
         pw=$(parse_generated_pw "$stage/cap")
         unset srcpath
@@ -1006,7 +2300,7 @@ do_pass() {  # --pass: one-off locks. lockd picks the passphrase (age-grade
         shred -uzn1 "$stage/cap" 2>/dev/null || true   # capture has the words
         unset srcpath
         local vcmp="$stage/vcmp"
-        if printf '%s\n' "$pw" | script -qfec "age -d -o $(printf %q "$vcmp") $(printf %q "$out")" /dev/null >/dev/null 2>&1; then
+        if printf '%s\n' "$pw" | script -qfec "$(printf '%q -d -o %q %q' "$EFF_AGE" "$vcmp" "$out")" /dev/null >/dev/null 2>&1; then
             if [[ -d "$p" ]]; then
                 vext="$stage/extract"; mkdir -p "$vext"
                 tar -xzf "$vcmp" -C "$vext" 2>/dev/null \
@@ -1064,7 +2358,7 @@ oneoff_restore_tree() {  # $1 = passphrase, $2 = the .tar.gz.age one-off.
     fi
     stage=$(mktemp -d "$(dirname "$p")/.lockd-ex.XXXXXX")
     chmod 700 "$stage"; mkdir -p "$stage/ex"; STAGE="$stage"
-    if ! printf '%s\n' "$pw" | script -qfec "age -d -o $(printf %q "$stage/ta") $(printf %q "$p")" /dev/null >/dev/null 2>&1 \
+    if ! printf '%s\n' "$pw" | script -qfec "$(printf '%q -d -o %q %q' "$EFF_AGE" "$stage/ta" "$p")" /dev/null >/dev/null 2>&1 \
         || [[ ! -s "$stage/ta" ]]; then
         dlg_err "Restore failed - those words did not open it.\nThe .age source is untouched."
         rm -rf "$stage"; STAGE=""; return 0
@@ -1095,7 +2389,8 @@ oneoff_restore_tree() {  # $1 = passphrase, $2 = the .tar.gz.age one-off.
 }
 
 do_decrypt() {
-    need age; need age-keygen
+    age_resolve || die "$EFF_AGE_ERROR"
+    [[ -n "$EFF_AGE_KEYGEN" ]] || die "age-keygen not found beside effective age"
     local paths=("$@")
     if (( ${#paths[@]} == 0 )); then
         mapfile -t paths < <(dlg_pick "lockd — pick .age to decrypt" "age files | *.age")
@@ -1103,13 +2398,22 @@ do_decrypt() {
     fi
     local p out any_keyed=0
     for p in "${paths[@]}"; do
+        [[ -f "$p" ]] || continue
+        if age_file_is_pq "$p"; then
+            age_require 1.3 "decrypting a post-quantum file"
+        fi
+    done
+    for p in "${paths[@]}"; do
         if [[ -f "$p" ]] && ! is_scrypt "$p"; then any_keyed=1; fi
     done
+    trap 'cleanup_ids; [[ -n "${VFDIR:-}" ]] && rm -rf "${VFDIR}"; [[ -n "${STAGE:-}" ]] && rm -rf "${STAGE}"; VFDIR=""; STAGE=""' EXIT
     if (( any_keyed == 1 )); then
         [[ -f "$(identity_path)" ]] || die "no default key to unlock"
         TMPID=$(unlock_identity)
+        if age_identity_is_pq "$TMPID"; then
+            age_require 1.3 "using a post-quantum key"
+        fi
     fi
-    trap 'cleanup_ids; [[ -n "${VFDIR:-}" ]] && rm -rf "${VFDIR}"; [[ -n "${STAGE:-}" ]] && rm -rf "${STAGE}"; VFDIR=""; STAGE=""' EXIT
     for p in "${paths[@]}"; do
         [[ -f "$p" ]] || { say "skip: $p (missing)"; continue; }
         if is_scrypt "$p"; then
@@ -1128,7 +2432,7 @@ do_decrypt() {
                 *.age) outo="${p%.age}" ;;
                 *)     outo="${p}.decrypted" ;;
             esac
-            if printf '%s\n' "$pw" | script -qfec "age -d -o $(printf %q "$outo") $(printf %q "$p")" /dev/null >/dev/null 2>&1; then
+            if printf '%s\n' "$pw" | script -qfec "$(printf '%q -d -o %q %q' "$EFF_AGE" "$outo" "$p")" /dev/null >/dev/null 2>&1; then
                 RESTORED="$outo"
                 say "decrypted: $p  ->  $outo"
             else
@@ -1152,7 +2456,7 @@ do_decrypt() {
             fi
             stage=$(mktemp -d "$(dirname "$p")/.lockd-ex.XXXXXX")
             STAGE="$stage"
-            if ! age -d -i "$TMPID" "$p" 2>/dev/null | tar -xzf - -C "$stage"; then
+            if ! "$EFF_AGE" -d -i "$TMPID" "$p" 2>/dev/null | tar -xzf - -C "$stage"; then
                 dlg_err "Restore failed - archive may be corrupt or extraction ran out of space.\nThe .age source is untouched. Partial output removed."
                 rm -rf "$stage"; STAGE=""
                 continue
@@ -1183,7 +2487,7 @@ do_decrypt() {
             *.age) out="${p%.age}" ;;
             *)     out="${p}.decrypted" ;;
         esac
-        age -d -i "$TMPID" -o "$out" "$p"
+        "$EFF_AGE" -d -i "$TMPID" -o "$out" "$p"
         RESTORED="$out"
         say "decrypted: $p  ->  $out"
     done
@@ -1211,7 +2515,17 @@ main() {
             --open)       OPEN=1 ;;
             --shred)     SHRED_MODE=1 ;;
             --selftest)  do_selftest; exit $? ;;
+            --check-age)
+                set +e
+                do_check_age
+                exit $? ;;
+            --update-age)
+                set +e
+                do_update_age
+                exit $? ;;
             --print-backend) dlg_backend; printf '%s\n' "$DLG"; exit 0 ;;
+            --print-age) age_resolve || die "$EFF_AGE_ERROR"
+                printf '%s %s %s\n' "$EFF_AGE_ORIGIN" "$EFF_AGE_VERSION" "$EFF_AGE"; exit 0 ;;
             --ctx-script)
                 shift
                 print_ctx_script "${1:-}" \
